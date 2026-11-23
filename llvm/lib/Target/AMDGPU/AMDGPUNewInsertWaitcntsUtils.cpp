@@ -143,25 +143,29 @@ bool trackedRegsOverlap(const SIRegisterInfo &TRI, MCRegister A, MCRegister B) {
   return TRI.regsOverlap(A, B);
 }
 
-bool DependencyQuery::overlaps(const SIRegisterInfo &TRI,
-                               MCRegister Reg) const {
+bool DependencyQuery::overlapsUnits(const SIRegisterInfo &TRI,
+                                    ArrayRef<MCRegUnit> Units, MCRegister Reg) {
   // Same rules as trackedRegsOverlap, with the checked side precomputed.
-  if (!Reg.isValid())
-    return false;
-  if (Reg == AMDGPU::SCC)
-    return ChecksSCC;
-  if (!TRI.isInAllocatableClass(Reg))
+  assert(Reg != AMDGPU::SCC && "SCC is not tracked with register units");
+  if (Units.empty() || !Reg.isValid() || !TRI.isInAllocatableClass(Reg))
     return false;
   return any_of(TRI.regunits(Reg),
-                [&](MCRegUnit U) { return binary_search(RegUnits, U); });
+                [&](MCRegUnit U) { return binary_search(Units, U); });
 }
 
-bool updatesVMCntOnly(const MachineInstr &MI) {
+/// \returns true if \p MI is a memory access that only increments the vector
+/// memory counter. Generic FLAT instructions may also access LDS and are
+/// excluded.
+static bool updatesVMCntOnly(const MachineInstr &MI) {
   return (SIInstrInfo::isVMEM(MI) && !SIInstrInfo::isFLAT(MI)) ||
          SIInstrInfo::isFLATGlobal(MI) || SIInstrInfo::isFLATScratch(MI);
 }
 
-bool mayUsePointSampleAccel(const GCNSubtarget &ST, const MachineInstr &MI) {
+/// \returns true if \p ST supports point sample acceleration and \p MI is an
+/// image instruction it may be applied to. Whether it is actually applied is
+/// decided by the hardware, so this is conservative.
+static bool mayUsePointSampleAccel(const GCNSubtarget &ST,
+                                   const MachineInstr &MI) {
   if (!ST.hasPointSampleAccel() || !SIInstrInfo::isMIMG(MI))
     return false;
 
@@ -170,15 +174,20 @@ bool mayUsePointSampleAccel(const GCNSubtarget &ST, const MachineInstr &MI) {
   return BaseInfo->PointSampleAccel;
 }
 
-HWEvents getVGPRWriteEvents(const GCNSubtarget &ST, const SIInstrInfo &TII,
-                            const MachineInstr &MI) {
+/// \returns the events that a VGPR written by the VMEM instruction \p MI is
+/// pending on.
+static HWEvents getVGPRWriteEvents(const GCNSubtarget &ST,
+                                   const SIInstrInfo &TII,
+                                   const MachineInstr &MI) {
   HWEvents Events = getSimplifiedVMEMEventsFor(MI, TII);
   if (mayUsePointSampleAccel(ST, MI))
     Events |= HWEvents::VMEM_READ_ACCESS;
   return Events;
 }
 
-MCRegister getOther16BitHalf(const SIRegisterInfo &TRI, MCRegister Reg) {
+/// \returns the other 16-bit half of \p Reg if \p Reg is a 16-bit register,
+/// or an invalid register otherwise.
+static MCRegister getOther16BitHalf(const SIRegisterInfo &TRI, MCRegister Reg) {
   const TargetRegisterClass *RC = TRI.getPhysRegBaseClass(Reg);
   if (!RC || TRI.getRegSizeInBits(*RC) != 16)
     return MCRegister();
@@ -186,6 +195,199 @@ MCRegister getOther16BitHalf(const SIRegisterInfo &TRI, MCRegister Reg) {
   MCRegister Reg32 = TRI.get32BitRegister(Reg);
   return TRI.getSubReg(Reg32,
                        isHi16Reg(Reg, TRI) ? AMDGPU::lo16 : AMDGPU::hi16);
+}
+
+bool isInOrderVGPRWrite(const GCNSubtarget &ST, const MachineInstr &MI,
+                        const MachineInstr &P) {
+  assert(updatesVMCntOnly(MI) && ST.hasVmemWriteVgprInOrder());
+  // The negation of SIW:2507-2511, per pending write instead of for the union
+  // of all pending writes to the register: the old pass waits for every
+  // pending write as soon as one of them is not in order.
+  //
+  // Writes that don't only update VM_CNT (i.e. FLAT) are assumed to be in
+  // order, like in the old pass, which does not track their events
+  // (SIW:1014-1027). This is an unverified assumption.
+  if (!updatesVMCntOnly(P))
+    return true;
+
+  // Pending writes of the same VMEM kind as MI land in order with it. Point
+  // sample acceleration may turn MI into a plain read, which is only in order
+  // with plain reads.
+  const SIInstrInfo &TII = *ST.getInstrInfo();
+  HWEvents InOrderEvents = getSimplifiedVMEMEventsFor(MI, TII);
+  if (mayUsePointSampleAccel(ST, MI))
+    InOrderEvents &= HWEvents::VMEM_READ_ACCESS;
+  return !(getVGPRWriteEvents(ST, TII, P) - InOrderEvents).any();
+}
+
+namespace {
+/// How an operand of MI is checked against the records of a counter.
+enum class OperandCheck {
+  /// Never conflicts with the counter.
+  None,
+  /// Against every record.
+  Always,
+  /// Against every record whose write is not in order with MI's write (see
+  /// \ref DependencyQuery::UnlessInOrderWriteUnits).
+  UnlessInOrderWrite,
+  /// Only against EXP_LDS_ACCESS records (see
+  /// \ref DependencyQuery::LDSDirOnlyUnits).
+  LDSDirOnly,
+};
+} // namespace
+
+/// \returns how operand \p Op of \p MI is checked on counter \p IC, based on
+/// its register class and use/def role.
+static OperandCheck getOperandCheck(const MachineInstr &MI,
+                                    const MachineOperand &Op,
+                                    const AMDGPUInstCounter &IC,
+                                    const GCNSubtarget &ST) {
+  const SIInstrInfo &TII = *ST.getInstrInfo();
+  const SIRegisterInfo &TRI = *ST.getRegisterInfo();
+  const MachineRegisterInfo &MRI = MI.getMF()->getRegInfo();
+
+  // MI does not read its tied source.
+  if (Op.isTied() && Op.isUse() && TII.doesNotReadTiedSource(MI))
+    return OperandCheck::None;
+
+  // TODO(gfx12+): X_CNT on defs, VA_VDST_*, VM_VSRC (SIW:2490-2496, 2534).
+  const Register Reg = Op.getReg();
+  if (TRI.isVectorRegister(MRI, Reg)) {
+    // Implicit VGPR operands of memory instructions only model
+    // super-register liveness.
+    if (Op.isImplicit() && MI.mayLoadOrStore())
+      return OperandCheck::None;
+
+    switch (IC.getType()) {
+    case LOAD_CNT:
+    case SAMPLE_CNT:
+    case BVH_CNT:
+      // RAW always waits. WAW waits unless both writes are guaranteed to land
+      // in order (SIW:2507-2519).
+      if (Op.isDef() && updatesVMCntOnly(MI) && ST.hasVmemWriteVgprInOrder())
+        return OperandCheck::UnlessInOrderWrite;
+      return OperandCheck::Always;
+    case EXP_CNT:
+      // WAR on a locked register. Uses only conflict with LDSDIR loads, whose
+      // destination is written asynchronously. This is more precise than the
+      // old pass (see DependencyQuery::LDSDirOnlyUnits).
+      return Op.isDef() ? OperandCheck::Always : OperandCheck::LDSDirOnly;
+    case DS_CNT:
+      return OperandCheck::Always;
+    default:
+      return OperandCheck::None;
+    }
+  }
+
+  if (Reg == AMDGPU::SCC)
+    return IC.getType() == KM_CNT ? OperandCheck::Always : OperandCheck::None;
+
+  // Other (scalar) registers are only written asynchronously by SMEM.
+  return IC.getEvents().contains(HWEvents::SMEM_ACCESS) ? OperandCheck::Always
+                                                        : OperandCheck::None;
+}
+
+/// \returns the register to check on \p IC for operand register \p Reg of
+/// \p MI: the enclosing 32-bit VGPR if a 16-bit write may clobber the other
+/// half (D16Writes32BitVgpr), else \p Reg.
+static MCRegister getRegToCheck(const MachineInstr &MI, MCRegister Reg,
+                                const AMDGPUInstCounter &IC,
+                                const GCNSubtarget &ST, bool IsExpertMode,
+                                bool IsTgSplit) {
+  // Port of determineVGPR16Dependency (SIW:1418-1457). With
+  // D16Writes32BitVgpr, a 16-bit write may clobber the whole 32-bit VGPR, so
+  // the other half is checked too if it has a pending write on IC and either
+  // MI is a VALU or MI's events on IC may complete out of order.
+  //
+  // The "other half has a pending write" condition is not checked: checking
+  // the 32-bit register only adds matches against records that write the
+  // other half, i.e. exactly when the condition holds.
+  const SIInstrInfo &TII = *ST.getInstrInfo();
+  const SIRegisterInfo &TRI = *ST.getRegisterInfo();
+  const MachineRegisterInfo &MRI = MI.getMF()->getRegInfo();
+  if (!ST.hasD16Writes32BitVgpr() || !TRI.isVectorRegister(MRI, Reg))
+    return Reg;
+
+  // A register outside of an allocatable class never has a pending write
+  // (see trackedRegsOverlap).
+  MCRegister OtherHalf = getOther16BitHalf(TRI, Reg);
+  if (!OtherHalf || !TRI.isInAllocatableClass(OtherHalf))
+    return Reg;
+
+  MCRegister Reg32 = TRI.get32BitRegister(Reg);
+  if (TII.isVALU(MI, /*AllowLDSDMA=*/false))
+    return Reg32;
+
+  HWEvents Events = getEventsFor(MI, ST, IsExpertMode, IsTgSplit);
+  Events &= IC.getEvents();
+  return Events.size() > 1 ? Reg32 : Reg;
+}
+
+DependencyQuery DependencyQuery::computeFor(const MachineInstr &MI,
+                                            const AMDGPUInstCounter &IC,
+                                            const GCNSubtarget &ST,
+                                            bool IsExpertMode, bool IsTgSplit) {
+  // FIXME: Written by Claude; looks good but needs thorough verif.
+  const SIRegisterInfo &TRI = *ST.getRegisterInfo();
+  DependencyQuery Q;
+
+  // RAW, WAW and WAR (EXP_CNT) via MI's operands (SIW:2468-2537).
+  for (const MachineOperand &Op : MI.operands()) {
+    if (!Op.isReg() || !Op.getReg())
+      continue;
+
+    const OperandCheck Check = getOperandCheck(MI, Op, IC, ST);
+    if (Check == OperandCheck::None)
+      continue;
+
+    MCRegister CheckReg = getRegToCheck(MI, Op.getReg().asMCReg(), IC, ST,
+                                        IsExpertMode, IsTgSplit);
+    if (CheckReg == AMDGPU::SCC) {
+      assert(Check == OperandCheck::Always);
+      Q.ChecksSCC = true;
+      continue;
+    }
+    // Skip registers that can't overlap anything in trackedRegsOverlap.
+    if (!CheckReg.isValid() || !TRI.isInAllocatableClass(CheckReg))
+      continue;
+
+    switch (Check) {
+    case OperandCheck::Always:
+      append_range(Q.AlwaysUnits, TRI.regunits(CheckReg));
+      break;
+    case OperandCheck::UnlessInOrderWrite:
+      append_range(Q.UnlessInOrderWriteUnits, TRI.regunits(CheckReg));
+      break;
+    case OperandCheck::LDSDirOnly:
+      append_range(Q.LDSDirOnlyUnits, TRI.regunits(CheckReg));
+      break;
+    case OperandCheck::None:
+      llvm_unreachable("handled above");
+    }
+  }
+  const auto SortUnique = [](SmallVectorImpl<MCRegUnit> &Units) {
+    sort(Units);
+    Units.erase(unique(Units), Units.end());
+  };
+  SortUnique(Q.AlwaysUnits);
+  SortUnique(Q.UnlessInOrderWriteUnits);
+  SortUnique(Q.LDSDirOnlyUnits);
+
+  // We only insert LOAD_CNT waits automatically for instructions that can
+  // depend on a previous LDS DMA. We'll precisely check it later, this is just
+  // a conservative approximation to avoid doing AA checks if they are not
+  // necessary.
+  Q.MayDependOnLDSDMA = IC.getType() == LOAD_CNT &&
+                        !SIInstrInfo::mayWriteLDSThroughDMA(MI) &&
+                        hasLDSOrFlatMemOperand(MI);
+
+  // Same as above but for instructions that can depend on previous SMEM loads.
+  if (IC.getEvents().contains(HWEvents::SMEM_ACCESS)) {
+    Q.MayDependOnSMEMLoad = any_of(
+        MI.memoperands(), [](const auto *MMO) { return MMO->isStore(); });
+  }
+
+  return Q;
 }
 
 void getEXPCntLockedOperands(const SIInstrInfo &TII, const SIRegisterInfo &TRI,

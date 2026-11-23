@@ -194,10 +194,6 @@ private:
   /// These are state-independent waits which are required by the ISA.
   Waitcnt getAlwaysRequiredWaitsBefore(const MachineInstr &MI) const;
 
-  /// \returns the \ref DependencyQuery of \p MI on counter \p IC in \p S.
-  DependencyQuery getDependencyQuery(const State &S, const MachineInstr &MI,
-                                     const AMDGPUInstCounter &IC) const;
-
   /// \returns true if \p MI must wait for record \p R of counter \p IC,
   /// through a register (RAW, WAW, WAR) or a memory dependency. \p Q is the
   /// query of \p MI on \p IC.
@@ -206,42 +202,16 @@ private:
                        const AMDGPUInstCounter &IC) const;
 
   /// \returns true if a register checked by \p Q has a dependency on an
-  /// operand of \p P via the counter \p T.
-  /// (see \ref getOperandsTrackedByCounter).
-  bool hasRegDependencyOn(const DependencyQuery &Q, const MachineInstr &P,
-                          InstCounterType T) const;
+  /// operand of the instruction of record \p R via the counter \p T.
+  /// (see \ref getOperandsTrackedByCounter). \p Q is the query of \p MI on
+  /// \p T.
+  bool hasRegDependencyOn(const DependencyQuery &Q, const MachineInstr &MI,
+                          const EventTrackerRecord &R, InstCounterType T) const;
 
   /// \returns true if \p MI has a memory dependency on \p P. (e.g. LDS access
   /// after aliasing DMAs). \p Q is the query of \p MI on the counter of \p P.
   bool hasMemDependencyOn(const DependencyQuery &Q, const MachineInstr &MI,
                           const MachineInstr &P) const;
-
-  /// \returns true if operand \p Op of \p MI can depend on a pending event of
-  /// counter \p IC, based on its register class, use/def role and, for WAW and
-  /// EXP_CNT uses, the pending events in \p S.
-  bool isOperandCheckedOn(const State &S, const MachineInstr &MI,
-                          const MachineOperand &Op,
-                          const AMDGPUInstCounter &IC) const;
-
-  /// \returns true if the VMEM instruction \p MI writing VGPR \p Reg needs no
-  /// WAW wait: the target writes VGPRs in order and every pending write to
-  /// \p Reg has the same VMEM event kind as \p MI.
-  bool isInOrderVGPRWrite(const State &S, const MachineInstr &MI,
-                          MCRegister Reg) const;
-
-  /// \returns the VGPR write events (see getVGPRWriteEvents) of the pending
-  /// VM_CNT-only producers that write \p Reg.
-  HWEvents getPendingVGPRWriteEvents(const State &S, MCRegister Reg) const;
-
-  /// \returns the register to check on \p IC for operand register \p Reg of
-  /// \p MI: the enclosing 32-bit VGPR if a 16-bit write may clobber the other
-  /// half (D16Writes32BitVgpr), else \p Reg.
-  MCRegister getRegToCheck(const State &S, const MachineInstr &MI,
-                           MCRegister Reg, const AMDGPUInstCounter &IC) const;
-
-  /// \returns true if there is a pending write to \p Ref tracked via \p T.
-  bool hasPendingWriteTo(const State &S, MCRegister Reg,
-                         InstCounterType T) const;
 
   /// \returns true if events pending on \p T may complete out of order, in
   /// which case only a wait for 0 guarantees anything.
@@ -556,8 +526,11 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsRequiredBy(const State &S,
 
     // Everything that doesn't depend on the record is computed once here, and
     // counters that no record can match are not scanned at all.
-    const DependencyQuery Q = getDependencyQuery(S, MI, IC);
-    if (!Q.canMatch())
+    /// FIXME: We could cache this for the whole function, it'd make
+    ///        repeated fixpoint iteration a bit simpler, which is good.
+    const DependencyQuery Q =
+        DependencyQuery::computeFor(MI, IC, ST, IsExpertMode, IsTgSplit);
+    if (!Q.canMatch(S.ET.getPendingEvents(T)))
       continue;
 
     auto Pred = [&](const EventTrackerRecord &R) {
@@ -676,180 +649,44 @@ bool AMDGPUNewInsertWaitcnts::writesCallAddrOrDst(
   });
 }
 
-DependencyQuery AMDGPUNewInsertWaitcnts::getDependencyQuery(
-    const State &S, const MachineInstr &MI, const AMDGPUInstCounter &IC) const {
-  // FIXME: Written by Claude; looks good but needs thorough verif.
-  DependencyQuery Q;
-
-  // RAW, WAW and WAR (EXP_CNT) via MI's operands (SIW:2468-2537). Neither the
-  // operand filter nor the D16 mapping depend on the State, but both may scan
-  // timelines (WAW exemption, D16), so they're done once per counter.
-  for (const MachineOperand &Op : MI.operands()) {
-    if (!Op.isReg() || !Op.getReg() || !isOperandCheckedOn(S, MI, Op, IC))
-      continue;
-
-    MCRegister Reg = getRegToCheck(S, MI, Op.getReg().asMCReg(), IC);
-    if (Reg == AMDGPU::SCC) {
-      Q.ChecksSCC = true;
-      continue;
-    }
-    // Skip registers that can't overlap anything in trackedRegsOverlap.
-    if (!Reg.isValid() || !TRI.isInAllocatableClass(Reg))
-      continue;
-    append_range(Q.RegUnits, TRI.regunits(Reg));
-  }
-  sort(Q.RegUnits);
-  Q.RegUnits.erase(unique(Q.RegUnits), Q.RegUnits.end());
-
-  // We only insert LOAD_CNT waits automatically for instructions that can
-  // depend on a previous LDS DMA. We'll precisely check it later, this is just
-  // a conservative approximation to avoid doing AA checks if they are not
-  // necessary.
-  Q.MayDependOnLDSDMA = IC.getType() == LOAD_CNT &&
-                        !SIInstrInfo::mayWriteLDSThroughDMA(MI) &&
-                        hasLDSOrFlatMemOperand(MI);
-
-  // Same as above but for instructions that can depend on previous SMEM loads.
-  if (&IC == SmemCounter) {
-    Q.MayDependOnSMEMLoad = any_of(
-        MI.memoperands(), [](const auto *MMO) { return MMO->isStore(); });
-  }
-
-  return Q;
-}
-
 bool AMDGPUNewInsertWaitcnts::hasDependencyOn(
     const DependencyQuery &Q, const MachineInstr &MI,
     const EventTrackerRecord &R, const AMDGPUInstCounter &IC) const {
-  const MachineInstr &P = *R.getMI();
-  return hasRegDependencyOn(Q, P, IC.getType()) || hasMemDependencyOn(Q, MI, P);
+  return hasRegDependencyOn(Q, MI, R, IC.getType()) ||
+         hasMemDependencyOn(Q, MI, *R.getMI());
 }
 
 bool AMDGPUNewInsertWaitcnts::hasRegDependencyOn(const DependencyQuery &Q,
-                                                 const MachineInstr &P,
+                                                 const MachineInstr &MI,
+                                                 const EventTrackerRecord &R,
                                                  InstCounterType T) const {
-  if (!Q.hasRegChecks())
+  const bool CheckLDSDirOnly =
+      !Q.LDSDirOnlyUnits.empty() &&
+      HWEvents(R.getKind()) == HWEvents::EXP_LDS_ACCESS;
+  if (!Q.hasRegChecks() && !CheckLDSDirOnly)
     return false;
 
+  const MachineInstr &P = *R.getMI();
   SmallVector<const MachineOperand *, 4> Tracked;
   getOperandsTrackedByCounter(TII, TRI, MRI, P, T, Tracked);
-  return any_of(Tracked, [&](const MachineOperand *TrackedOp) {
-    return Q.overlaps(TRI, TrackedOp->getReg().asMCReg());
-  });
-}
 
-bool AMDGPUNewInsertWaitcnts::isOperandCheckedOn(
-    const State &S, const MachineInstr &MI, const MachineOperand &Op,
-    const AMDGPUInstCounter &IC) const {
-  // MI does not read its tied source.
-  if (Op.isTied() && Op.isUse() && TII.doesNotReadTiedSource(MI))
-    return false;
-
-  // TODO(gfx12+): X_CNT on defs, VA_VDST_*, VM_VSRC (SIW:2490-2496, 2534).
-  const Register Reg = Op.getReg();
-  if (TRI.isVectorRegister(MRI, Reg)) {
-    // Implicit VGPR operands of memory instructions only model
-    // super-register liveness.
-    if (Op.isImplicit() && MI.mayLoadOrStore())
-      return false;
-
-    switch (IC.getType()) {
-    case LOAD_CNT:
-    case SAMPLE_CNT:
-    case BVH_CNT:
-      // RAW always waits. WAW waits unless both writes are guaranteed to land
-      // in order.
-      return Op.isUse() || !isInOrderVGPRWrite(S, MI, Reg.asMCReg());
-    case EXP_CNT:
-      // WAR on a locked register. Uses only conflict with LDS parameter
-      // loads, whose destination is written asynchronously.
-      return Op.isDef() ||
-             S.ET.getPendingEvents(EXP_CNT).contains(HWEvents::EXP_LDS_ACCESS);
-    case DS_CNT:
+  // Checked last, as only writes to the same register need it.
+  bool NeedsInOrderCheck = false;
+  for (const MachineOperand *TrackedOp : Tracked) {
+    const MCRegister Reg = TrackedOp->getReg().asMCReg();
+    if (Reg == AMDGPU::SCC) {
+      if (Q.ChecksSCC)
+        return true;
+      continue;
+    }
+    if (DependencyQuery::overlapsUnits(TRI, Q.AlwaysUnits, Reg) ||
+        (CheckLDSDirOnly &&
+         DependencyQuery::overlapsUnits(TRI, Q.LDSDirOnlyUnits, Reg)))
       return true;
-    default:
-      return false;
-    }
+    NeedsInOrderCheck |=
+        DependencyQuery::overlapsUnits(TRI, Q.UnlessInOrderWriteUnits, Reg);
   }
-
-  if (Reg == AMDGPU::SCC)
-    return IC.getType() == KM_CNT;
-
-  // Other (scalar) registers are only written asynchronously by SMEM.
-  return &IC == SmemCounter;
-}
-
-bool AMDGPUNewInsertWaitcnts::isInOrderVGPRWrite(const State &S,
-                                                 const MachineInstr &MI,
-                                                 MCRegister Reg) const {
-  // The negation of SIW:2511-2515. Without per-register pending events in the
-  // state, they are recomputed from the timelines.
-  if (!updatesVMCntOnly(MI) || !ST.hasVmemWriteVgprInOrder())
-    return false;
-
-  HWEvents Pending = getPendingVGPRWriteEvents(S, Reg);
-  if ((Pending - getSimplifiedVMEMEventsFor(MI, TII)).any())
-    return false;
-
-  // Point sample acceleration may turn MI into a plain read, which is not
-  // in order with other kinds of pending writes.
-  return !mayUsePointSampleAccel(ST, MI) ||
-         !(Pending - HWEvents::VMEM_READ_ACCESS).any();
-}
-
-HWEvents
-AMDGPUNewInsertWaitcnts::getPendingVGPRWriteEvents(const State &S,
-                                                   MCRegister Reg) const {
-  // Old pass: VGPRPendingEvents, only set by producers that update VM_CNT
-  // only (SIW:1012-1027).
-  HWEvents Pending;
-  for (InstCounterType T : {LOAD_CNT, SAMPLE_CNT, BVH_CNT}) {
-    for (const EventTrackerRecord &R : S.ET.getTimeline(T)) {
-      const MachineInstr &P = *R.getMI();
-      if (!updatesVMCntOnly(P))
-        continue;
-      if (any_of(P.defs(), [&](const MachineOperand &Def) {
-            return trackedRegsOverlap(TRI, Reg, Def.getReg().asMCReg());
-          }))
-        Pending |= getVGPRWriteEvents(ST, TII, P);
-    }
-  }
-  return Pending;
-}
-
-MCRegister
-AMDGPUNewInsertWaitcnts::getRegToCheck(const State &S, const MachineInstr &MI,
-                                       MCRegister Reg,
-                                       const AMDGPUInstCounter &IC) const {
-  // Port of determineVGPR16Dependency (SIW:1418-1457). With
-  // D16Writes32BitVgpr, a 16-bit write may clobber the whole 32-bit VGPR, so
-  // the other half is checked too if it has a pending write on T and either
-  // MI is a VALU or MI's events on T may complete out of order.
-  if (!ST.hasD16Writes32BitVgpr() || !TRI.isVectorRegister(MRI, Reg))
-    return Reg;
-
-  MCRegister OtherHalf = getOther16BitHalf(TRI, Reg);
-  if (!OtherHalf || !hasPendingWriteTo(S, OtherHalf, IC.getType()))
-    return Reg;
-
-  MCRegister Reg32 = TRI.get32BitRegister(Reg);
-  if (TII.isVALU(MI, /*AllowLDSDMA=*/false))
-    return Reg32;
-
-  HWEvents Events = getEventsFor(MI, ST, IsExpertMode, IsTgSplit);
-  Events &= IC.getEvents();
-  return Events.size() > 1 ? Reg32 : Reg;
-}
-
-bool AMDGPUNewInsertWaitcnts::hasPendingWriteTo(const State &S, MCRegister Reg,
-                                                InstCounterType T) const {
-  return any_of(S.ET.getTimeline(T), [&](const EventTrackerRecord &R) {
-    SmallVector<const MachineOperand *, 4> Tracked;
-    getOperandsTrackedByCounter(TII, TRI, MRI, *R.getMI(), T, Tracked);
-    return any_of(Tracked, [&](const MachineOperand *Op) {
-      return trackedRegsOverlap(TRI, Reg, Op->getReg().asMCReg());
-    });
-  });
+  return NeedsInOrderCheck && !isInOrderVGPRWrite(ST, MI, P);
 }
 
 bool AMDGPUNewInsertWaitcnts::hasMemDependencyOn(const DependencyQuery &Q,

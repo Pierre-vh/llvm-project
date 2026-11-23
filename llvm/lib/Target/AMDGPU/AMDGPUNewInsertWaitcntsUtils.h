@@ -83,14 +83,30 @@ bool definesAnyRUs(const SIRegisterInfo &TRI, const MachineInstr &MI,
 bool trackedRegsOverlap(const SIRegisterInfo &TRI, MCRegister A, MCRegister B);
 
 /// Per-(MI, counter) dependency check inputs that don't depend on the
-/// record being checked. This is computed once from the current state and then
-/// matched against each record on the counter's timeline.
+/// record being checked, nor on the state. This is computed once (see
+/// \ref computeFor) and then matched against each record on the counter's
+/// timeline.
+///
+/// The registers of MI that could conflict with an in-flight event on the
+/// counter are stored as sorted, unique register units, in one of the *Units
+/// fields depending on which records they are checked against. Only registers
+/// in an allocatable class are stored, and never SCC (see \ref ChecksSCC).
 struct DependencyQuery {
-  /// Sorted, unique register units of the registers of MI that could conflict
-  /// (RAW, WAW, ...) with an in-flight event on the instruction counter. Only
-  /// contains registers in an allocatable class, and never SCC (see
-  /// \ref ChecksSCC for that).
-  SmallVector<MCRegUnit, 16> RegUnits;
+  /// Registers checked against every record.
+  SmallVector<MCRegUnit, 16> AlwaysUnits;
+  /// VGPR defs on LOAD_CNT, SAMPLE_CNT and BVH_CNT, when MI only updates
+  /// VM_CNT and the target writes VGPRs in order. They are only checked
+  /// against records whose VGPR write is not in order with MI's write (see
+  /// \ref isInOrderVGPRWrite). Otherwise, VGPR defs on these counters are in
+  /// \ref AlwaysUnits.
+  SmallVector<MCRegUnit, 4> UnlessInOrderWriteUnits;
+  /// VGPR uses on EXP_CNT. They are only checked against records of kind
+  /// EXP_LDS_ACCESS, i.e. LDS direct and parameter loads (LDSDIR).
+  /// This is more precise than the old pass, which waits on any EXP_CNT
+  /// event of the register once an LDSDIR load is pending (SIW:2521-2525).
+  /// Only LDSDIR loads write a register asynchronously: every other EXP_CNT
+  /// event locks registers that it reads, which is RAR for a use.
+  SmallVector<MCRegUnit, 4> LDSDirOnlyUnits;
   /// MI checks SCC on the counter.
   bool ChecksSCC = false;
   /// MI may access LDS written by a pending LDS DMA (LOAD_CNT only).
@@ -101,37 +117,48 @@ struct DependencyQuery {
   /// only). Conservative in the same way as \ref MayDependOnLDSDMA.
   bool MayDependOnSMEMLoad = false;
 
-  bool hasRegChecks() const { return ChecksSCC || !RegUnits.empty(); }
+  /// \returns the query of \p MI on counter \p IC.
+  ///
+  /// This is a pure function of its arguments: the result stays valid for as
+  /// long as \p MI and the MIR it refers to are not modified.
+  ///
+  /// \param IsExpertMode, IsTgSplit See \ref getEventsFor.
+  static DependencyQuery computeFor(const MachineInstr &MI,
+                                    const AMDGPUInstCounter &IC,
+                                    const GCNSubtarget &ST, bool IsExpertMode,
+                                    bool IsTgSplit);
+
+  /// \returns true if there are register checks that apply to records of
+  /// every kind, i.e. other than \ref LDSDirOnlyUnits.
+  bool hasRegChecks() const {
+    return ChecksSCC || !AlwaysUnits.empty() ||
+           !UnlessInOrderWriteUnits.empty();
+  }
   bool hasMemChecks() const { return MayDependOnLDSDMA || MayDependOnSMEMLoad; }
 
-  /// \returns false if no record of the counter can match.
-  bool canMatch() const {
-    return hasRegChecks() || hasMemChecks();
+  /// \returns false if no record of the counter can match, given the events
+  /// \p Pending on the counter.
+  bool canMatch(HWEvents Pending) const {
+    return hasRegChecks() || hasMemChecks() ||
+           (!LDSDirOnlyUnits.empty() &&
+            Pending.contains(HWEvents::EXP_LDS_ACCESS));
   }
 
-  /// \returns true if \p Reg overlaps a checked register, with the rules of
-  /// \ref trackedRegsOverlap.
-  bool overlaps(const SIRegisterInfo &TRI, MCRegister Reg) const;
+  /// \returns true if \p Reg overlaps a register unit of \p Units, with the
+  /// rules of \ref trackedRegsOverlap.
+  /// \pre \p Units is sorted and \p Reg is not SCC.
+  static bool overlapsUnits(const SIRegisterInfo &TRI,
+                            ArrayRef<MCRegUnit> Units, MCRegister Reg);
 };
 
-/// \returns true if \p MI is a memory access that only increments the vector
-/// memory counter. Generic FLAT instructions may also access LDS and are
-/// excluded.
-bool updatesVMCntOnly(const MachineInstr &MI);
-
-/// \returns true if \p ST supports point sample acceleration and \p MI is an
-/// image instruction it may be applied to. Whether it is actually applied is
-/// decided by the hardware, so this is conservative.
-bool mayUsePointSampleAccel(const GCNSubtarget &ST, const MachineInstr &MI);
-
-/// \returns the events that a VGPR written by the VMEM instruction \p MI is
-/// pending on.
-HWEvents getVGPRWriteEvents(const GCNSubtarget &ST, const SIInstrInfo &TII,
-                            const MachineInstr &MI);
-
-/// \returns the other 16-bit half of \p Reg if \p Reg is a 16-bit register,
-/// or an invalid register otherwise.
-MCRegister getOther16BitHalf(const SIRegisterInfo &TRI, MCRegister Reg);
+/// \returns true if the pending VGPR write of \p P lands in order with the
+/// VGPR write of \p MI, so that \p MI needs no WAW wait for it. If \p P does
+/// not only update VM_CNT (i.e. FLAT), its write is assumed to be in order,
+/// like in the old pass. This is an unverified assumption.
+/// \pre \p MI writes VGPRs and only updates VM_CNT, and the target writes
+/// VGPRs in order.
+bool isInOrderVGPRWrite(const GCNSubtarget &ST, const MachineInstr &MI,
+                        const MachineInstr &P);
 
 /// Collects in \p Ops the operands of \p MI whose registers stay in use by
 /// the hardware after \p MI issues, until EXP_CNT is decremented for \p MI:
