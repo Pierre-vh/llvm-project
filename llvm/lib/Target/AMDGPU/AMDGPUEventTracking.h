@@ -13,9 +13,11 @@
 /// outstanding and how far back they are, but does not directly compute waits.
 ///
 ///   - \ref CounterInfo: constant per-counter description (events, limit).
-///   - \ref EventTrackerRecord: a view of a (MachineInstr, SingleHWEvent) pair
-///     with a wait value: the largest N such that waiting for the counter to
-///     reach N or lower guarantees that the event has completed.
+///   - \ref EventTrackerRecord: a view of an event of a MachineInstr on a
+///     counter: its kind (\ref SingleHWEvent), the register units that depend
+///     on its completion (e.g. written by a load, read by an export), and a
+///     wait value: the largest N such that waiting for the counter to reach N
+///     or lower guarantees that the event has completed.
 ///   - \ref EventTracker: per-MBB state; for each counter, a count and a
 ///     timeline of records sorted by descending wait value.
 ///     Driven by the client during an RPO dataflow analysis:
@@ -34,6 +36,13 @@
 /// clients to build helpers on top of it that combine the timeline with
 /// additional information (e.g. alias analysis, subtarget-specific behavior)
 /// to compute more precise waits.
+///
+/// Scope: the tracker only answers questions of the form "what must I wait for
+/// on counter T so that register unit R, or event kind K, is safe". Anything
+/// else (memory dependencies through alias analysis, LDS DMA, flat quirks,
+/// in-order VGPR writes, ...) belongs in client helpers that iterate the
+/// timeline. Keep it that way: new kinds of state should not be added here
+/// unless they are needed to answer such questions efficiently.
 ///
 /// TODO For Long Term:
 ///   - Fix the `Counter` array, it's really not ideal. Find a cleaner way to
@@ -58,21 +67,26 @@
 #include "AMDGPUHWEvents.h"
 #include "AMDGPUWaitcntUtils.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/iterator_range.h"
+#include "llvm/MC/MCRegister.h"
+#include <optional>
 
 namespace llvm {
 class raw_ostream;
 class MachineBasicBlock;
 
 namespace AMDGPU {
+
 namespace et_detail {
 
 /// Storage structure for individual records of events in the EventTracker.
 struct RecordImpl {
-  RecordImpl(MachineInstr &MI, SingleHWEvent Kind, uint32_t Stamp)
-      : MI(&MI), Kind(Kind), Stamp(Stamp) {}
+  RecordImpl(MachineInstr &MI, SingleHWEvent Kind, uint32_t Stamp,
+             ArrayRef<MCRegUnit> RegUnits)
+      : MI(&MI), Kind(Kind), Stamp(Stamp), RegUnits(RegUnits) {}
 
   MachineInstr *MI = nullptr;
   SingleHWEvent Kind;
@@ -81,12 +95,16 @@ struct RecordImpl {
   /// inserted. Only meaningful relative to that clock: see
   /// \ref CounterData::waitOf.
   uint32_t Stamp = 0;
+
+  /// Sorted and unique register units that depend on this record's event.
+  /// Not owned: see \ref EventTracker::record.
+  ArrayRef<MCRegUnit> RegUnits;
 };
 
 /// Storage structure for all information pertaining to one InstCounterType in
 /// EventTracker.
 struct CounterData {
-  using TimelineTy = SmallVector<RecordImpl, 16>;
+  using TimelineTy = SmallVector<RecordImpl, 8>;
 
   /// Info about the counter. If nullptr, then this CounterData is invalid and
   /// represents a counter not being tracked.
@@ -108,15 +126,40 @@ struct CounterData {
   /// whenever events are removed.
   HWEvents PendingEventsCache;
 
+  using RegUnitCacheTy = DenseMap<MCRegUnit, uint32_t>;
+
+  /// Map of register unit -> Stamp of the youngest record that has that
+  /// register unit. Only contains register units of records in
+  /// \ref Timeline.
+  RegUnitCacheTy YoungestByRegUnit;
+
   bool IsIndeterminate = false;
 
   bool isTracked() const { return IC != nullptr; }
 
   /// \returns the wait value of \p R, which must belong to this timeline:
-  uint32_t waitOf(const RecordImpl &R) const {
-    assert(R.Stamp <= Clock);
-    return Clock - R.Stamp;
+  uint32_t waitOf(const RecordImpl &R) const { return waitOf(R.Stamp); }
+
+  uint32_t waitOf(uint32_t Stamp) const {
+    assert(Stamp <= Clock);
+    return Clock - Stamp;
   }
+
+  /// \returns the stamp of the youngest record that has any of \p RegUnits,
+  /// or std::nullopt if no record has any of them.
+  std::optional<uint32_t> getYoungestStamp(ArrayRef<MCRegUnit> RegUnits) const;
+
+  /// \returns the \ref YoungestByRegUnit cache of \p Timeline, which must be
+  /// sorted.
+  static RegUnitCacheTy computeYoungestByRegUnit(const TimelineTy &Timeline);
+
+  void rebuildYoungestByRegUnit() {
+    YoungestByRegUnit = computeYoungestByRegUnit(Timeline);
+  }
+
+  /// Removes the oldest \p NumRecords records from the timeline, keeping the
+  /// register unit cache and pending events up to date.
+  void eraseOldest(unsigned NumRecords);
 };
 } // namespace et_detail
 
@@ -133,6 +176,10 @@ public:
 
   /// \returns the kind of record this is, as a \ref SingleHWEvent.
   SingleHWEvent getKind() const { return Record->Kind; }
+
+  /// \returns the sorted and unique register units that depend on this
+  /// record's event.
+  ArrayRef<MCRegUnit> getRegUnits() const { return Record->RegUnits; }
 
   /// \returns the largest wait value N such that waiting for the counter to
   /// reach N or lower guarantees this record's event has completed.
@@ -184,7 +231,6 @@ private:
 class EventTracker {
   using RecordImpl = et_detail::RecordImpl;
   using CounterData = et_detail::CounterData;
-  using RecordIdentity = std::pair<MachineInstr *, SingleHWEvent>;
 
   struct EventTrackerRecordMapper {
     const CounterData *CD = nullptr;
@@ -207,18 +253,29 @@ public:
   /// Prepare this EventTracker for iteration through its basic block.
   ///
   /// Clears the current state and merges the state of the EventTrackers of
-  /// predecessor MBBs. Records with the same identity (MachineInstr and
-  /// SingleHWEvent) are merged and only the lowest wait value is kept.
+  /// predecessor MBBs. Records of the same MachineInstr are merged and only the
+  /// lowest wait value is kept. A MachineInstr must have the same kind and
+  /// register units in all its records of a counter (asserted).
   /// Counts are merged by taking the maximum.
   ///
   /// \param Preds the EventTrackers of the predecessors of the MBB, in any
   /// order. May contain this EventTracker if the MBB is its own predecessor.
   void enterBlock(ArrayRef<const EventTracker *> Preds);
 
-  /// Record an event of type \p Event at a MachineInstr \p MI, which will
-  /// affect all counters that have \p Event in their event set.
-  /// \pre \p Event belongs to at least one \ref InstCounterType.
-  void record(MachineInstr &MI, SingleHWEvent Event);
+  /// Record an event \p Kind of the MachineInstr \p MI on the counter \p T.
+  /// This ages all pre-existing records of \p T by one.
+  /// \pre \p T is tracked and \p Kind belongs to its event set.
+  ///
+  /// \p RegUnits are the register units that depend on the completion of the
+  /// event (e.g. written by a load), and are used to efficiently find the
+  /// youngest record of a register unit (see \ref getWaitValueForYoungest and
+  /// \ref getTimeline). They must be sorted and unique. All records of a
+  /// MachineInstr in a counter must have the same register units (see
+  /// \ref enterBlock).
+  /// \p RegUnits is not copied: the array must outlive this tracker and every
+  /// tracker the record is imported into through \ref enterBlock.
+  void record(InstCounterType T, MachineInstr &MI, SingleHWEvent Kind,
+              ArrayRef<MCRegUnit> RegUnits = {});
 
   /// Set the \ref count of \p T to its limit ( \ref isCapped returns true).
   /// The timeline is unaffected. If the counter isn't tracked or has no limit,
@@ -265,7 +322,22 @@ public:
   /// wait value (oldest first).
   /// The returned iterators are invalidated whenever the timeline changes (e.g.
   /// \ref record, \ref drain, \ref enterBlock).
-  iterator_range<TimelineIt> getTimeline(InstCounterType T) const;
+  ///
+  /// If \p Hints is not empty, the returned range is narrowed down to a
+  /// prefix of the timeline that contains all records which have one or more
+  /// of the register units in \p Hints. It may also contain records that have
+  /// none of them, and is empty if no record has any of them.
+  iterator_range<TimelineIt> getTimeline(InstCounterType T,
+                                         ArrayRef<MCRegUnit> Hints = {}) const;
+
+  /// \returns the largest wait value N such that waiting for the counter \p T
+  /// to reach N or lower guarantees that the youngest record having any of
+  /// \p RegUnits has completed (i.e. the minimum wait value of these records),
+  /// or std::nullopt if no record has any of \p RegUnits.
+  /// Conservative across merged paths.
+  std::optional<unsigned>
+  getWaitValueForYoungest(InstCounterType T,
+                          ArrayRef<MCRegUnit> RegUnits) const;
 
   /// \returns true if the timeline of \p T is identical (same records, same
   /// order) in this tracker and in \p Other.
@@ -297,6 +369,11 @@ private:
   /// Import all records from the predecessor trackers in \p Preds and
   /// reconcile divergence at joins.
   void recordIncomings(ArrayRef<const EventTracker *> Preds);
+
+  /// Sets \p CD to the merge of the same counter in all of \p Preds: records
+  /// of the same MachineInstr are collapsed (see \ref enterBlock). \p CD may
+  /// belong to one of \p Preds.
+  void mergeIncomings(CounterData &CD, ArrayRef<const EventTracker *> Preds);
 
   const MachineBasicBlock *MBB;
 

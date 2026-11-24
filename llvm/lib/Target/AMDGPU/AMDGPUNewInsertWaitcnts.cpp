@@ -93,7 +93,7 @@ public:
         MFI(*MF.getInfo<AMDGPUMachineFunctionInfo>()), TII(*ST.getInstrInfo()),
         TRI(*ST.getRegisterInfo()), MRI(MF.getRegInfo()),
         InstCounters(MFI.getInstCounters()), IV(getIsaVersion(ST.getCPU())),
-        RPO(MF), LoopPreInfo(MF, MLI) {
+        RPO(MF), LoopPreInfo(MF, MLI), TrackedRegUnits(TII, TRI, MRI) {
     SmemCounter = getCounterForEvent(HWEvents::SMEM_ACCESS, InstCounters);
 
     EntryBlocksNeedWaits = !MFI.isEntryFunction() &&
@@ -130,12 +130,12 @@ private:
   /// Checks that the emitted MIR satisfies every dependency (debug aid).
   void verify();
 
-  /// Walks \p MBB from its in-state (rebuilt from the predecessors'
-  /// \p OutStates) and leaves its out-state in \p OutStates. Blocks in
+  /// Walks \p MBB from its in-state (rebuilt from \p Preds, the out-states
+  /// of its predecessors) and leaves its out-state in \p S. Blocks in
   /// \p ForceDrain are fully drained before their terminator. Decisions are
   /// recorded in \p Sol.
-  void walkBlock(MachineBasicBlock &MBB,
-                 DenseMap<const MachineBasicBlock *, State> &OutStates,
+  void walkBlock(MachineBasicBlock &MBB, State &S,
+                 ArrayRef<const EventTracker *> Preds,
                  const DenseSet<const MachineBasicBlock *> &ForceDrain,
                  Solution &Sol);
 
@@ -194,19 +194,12 @@ private:
   /// These are state-independent waits which are required by the ISA.
   Waitcnt getAlwaysRequiredWaitsBefore(const MachineInstr &MI) const;
 
-  /// \returns true if \p MI must wait for record \p R of counter \p IC,
-  /// through a register (RAW, WAW, WAR) or a memory dependency. \p Q is the
-  /// query of \p MI on \p IC.
-  bool hasDependencyOn(const DependencyQuery &Q, const MachineInstr &MI,
-                       const EventTrackerRecord &R,
-                       const AMDGPUInstCounter &IC) const;
-
-  /// \returns true if a register checked by \p Q has a dependency on an
-  /// operand of the instruction of record \p R via the counter \p T.
-  /// (see \ref getOperandsTrackedByCounter). \p Q is the query of \p MI on
-  /// \p T.
-  bool hasRegDependencyOn(const DependencyQuery &Q, const MachineInstr &MI,
-                          const EventTrackerRecord &R, InstCounterType T) const;
+  /// Adds to \p W the waits on the counter of \p IC that \p MI needs for its
+  /// register (RAW, WAW, WAR) and memory dependencies. \p Q is the query of
+  /// \p MI on \p IC.
+  void addDependencyWaits(Waitcnt &W, const State &S, const DependencyQuery &Q,
+                          const MachineInstr &MI,
+                          const AMDGPUInstCounter &IC) const;
 
   /// \returns true if \p MI has a memory dependency on \p P. (e.g. LDS access
   /// after aliasing DMAs). \p Q is the query of \p MI on the counter of \p P.
@@ -226,11 +219,6 @@ private:
   /// \returns \p W without its LOAD_CNT wait if only cache invalidates are
   /// pending on LOAD_CNT.
   Waitcnt removeVmemInvOnlyWait(const State &S, Waitcnt W) const;
-
-  /// \returns true if \p P writes the callee address of \p Call or, for a
-  /// register callee, its saved return address.
-  bool writesCallAddrOrDst(const MachineInstr &P,
-                           const MachineInstr &Call) const;
 
   /// Applies the wait \p W to \p S. Non-zero waits on out-of-order counters
   /// are ignored. The only caller of EventTracker::drain.
@@ -281,9 +269,14 @@ private:
 
   /// Adds to \p W the wait on \p T for the youngest record matching \p Pred,
   /// or a wait for 0 if \p DrainAll.
-  void waitForMatchingRecords(
-      Waitcnt &W, const State &S, InstCounterType T, bool DrainAll,
-      function_ref<bool(const EventTrackerRecord &)> Pred) const;
+  /// If \p Hints is not empty, only the records visited by
+  /// \ref EventTracker::getTimeline with these hints are checked: \p Pred
+  /// must imply that the record has one of the register units in \p Hints.
+  void
+  waitForMatchingRecords(Waitcnt &W, const State &S, InstCounterType T,
+                         bool DrainAll,
+                         function_ref<bool(const EventTrackerRecord &)> Pred,
+                         ArrayRef<MCRegUnit> Hints = {}) const;
 
   /// \returns true if, given \p S, a waitcnt N for \p T will have to become a
   /// conservative waitcnt 0 instead.
@@ -292,8 +285,7 @@ private:
   /// \returns the wait on \p T that guarantees completion of a record whose
   /// wait value is \p WaitValue: 0 if \p willNeedWaitZero returns true, else
   /// \p WaitValue capped at the counter limit - 1.
-  unsigned waitFor(const State &S, InstCounterType T,
-                   unsigned WaitValue) const;
+  unsigned waitFor(const State &S, InstCounterType T, unsigned WaitValue) const;
 
   /// \returns true if waits on \p T (LOAD_CNT or DS_CNT) must be 0 because a
   /// flat access that may hit both VMEM and LDS is pending, and the target
@@ -316,6 +308,8 @@ private:
   WaitcntRPOInfo RPO;
   PassOptions Opts;
   WaitcntLoopPreheaderInfo LoopPreInfo;
+  /// Owns the register units of the records of every EventTracker.
+  TrackedRegUnitsCache TrackedRegUnits;
   mutable std::optional<PerInstructionCache> PerInstCache;
 
   bool EntryBlocksNeedWaits = false;
@@ -357,12 +351,19 @@ void AMDGPUNewInsertWaitcnts::solve(Solution &Sol) {
   RPOWorklist WL(RPO);
   while (MachineBasicBlock *MBB = WL.pop()) {
     const bool IsRetreating = RPO.getRetreatingBlocks().contains(MBB);
-    State Old = OutStates.at(MBB);
+    // The new out-state is built from scratch, so move the old one out instead
+    // of copying it. If MBB is its own predecessor, its in-state comes from
+    // Old.
+    State &New = OutStates.at(MBB);
+    State Old = std::exchange(New, State(*MBB, InstCounters));
+    SmallVector<const EventTracker *, 4> Preds;
+    for (const MachineBasicBlock *P : MBB->predecessors())
+      Preds.push_back(P == MBB ? &Old.ET : &OutStates.at(P).ET);
+
     // The last visit always wins, so preemptively clear the solution.
     Sol.forget(*MBB);
 
-    walkBlock(*MBB, OutStates, ForceDrain, Sol);
-    State &New = OutStates.at(MBB);
+    walkBlock(*MBB, New, Preds, ForceDrain, Sol);
 
     if (IsRetreating) {
       for (const AMDGPUInstCounter &IC : InstCounters) {
@@ -440,8 +441,16 @@ bool AMDGPUNewInsertWaitcnts::shouldFlushPreheader(
   if (!StoreOnlyLoop && !LoadsUnused)
     return false;
 
+  // [TL iteration] Looking up each unit of UsedVectorUnits in the register
+  // unit cache instead would cost O(|UsedVectorUnits|), which is usually larger
+  // than the LOAD_CNT timeline.
+  // The register units of LOAD_CNT records are the units of their explicit
+  // vector defs, and UsedVectorUnits only has vector units, so this is
+  // equivalent to checking all explicit defs.
   return any_of(S.ET.getTimeline(LOAD_CNT), [&](const EventTrackerRecord &R) {
-    return definesAnyRUs(TRI, *R.getMI(), L->UsedVectorUnits);
+    return any_of(R.getRegUnits(), [&](MCRegUnit RU) {
+      return L->UsedVectorUnits.contains(RU);
+    });
   });
 }
 
@@ -484,6 +493,7 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsBefore(const State &S,
   }
 
   if (Preceding.SeenLDSDirectWait) {
+    // [TL iteration] LDS DMAs are not tagged.
     waitForMatchingRecords(
         W, S, LOAD_CNT, /*DrainAll=*/false,
         [&](const auto &R) { return TII.isNonAsyncLdsDmaWrite(*R.getMI()); });
@@ -508,13 +518,19 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsRequiredBy(const State &S,
   // Calls: the callee's entry waits for everything for us, so we only need to
   // wait on a SMEM write if it touches the call addr or dst.
   if (MI.isCall()) {
-    // Don't scan the TL if we don't even have a SMEM_ACCESS.
-    if (S.ET.getPendingEvents(SmemT) & HWEvents::SMEM_ACCESS) {
-      auto Pred = [&](const auto &R) {
+    if (S.ET.getPendingEvents(SmemT).contains(HWEvents::SMEM_ACCESS)) {
+      SmallVector<MCRegUnit, 8> CallUnits;
+      getCallAddrRegUnits(TII, TRI, MI, CallUnits);
+      // We need to find a record with some RU + Kind combination, so a timeline
+      // iteration is needed.
+      auto Pred = [&](const EventTrackerRecord &R) {
         return HWEvents(R.getKind()) == HWEvents::SMEM_ACCESS &&
-               writesCallAddrOrDst(*R.getMI(), MI);
+               regUnitsOverlap(R.getRegUnits(), CallUnits);
       };
-      waitForMatchingRecords(W, S, SmemT, /*DrainAll=*/false, Pred);
+      // Empty hints would scan the whole timeline.
+      if (!CallUnits.empty())
+        waitForMatchingRecords(W, S, SmemT, /*DrainAll=*/false, Pred,
+                               CallUnits);
     }
     return W;
   }
@@ -533,10 +549,7 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsRequiredBy(const State &S,
     if (!Q.canMatch(S.ET.getPendingEvents(T)))
       continue;
 
-    auto Pred = [&](const EventTrackerRecord &R) {
-      return hasDependencyOn(Q, MI, R, IC);
-    };
-    waitForMatchingRecords(W, S, T, /*DrainAll=*/false, Pred);
+    addDependencyWaits(W, S, Q, MI, IC);
   }
 
   // Counters that must be empty before MI. The old pass simplifies these like
@@ -552,32 +565,27 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsRequiredBy(const State &S,
     static constexpr HWEvents ExpCntDrainEvents =
         HWEvents::EXP_GPR_LOCK | HWEvents::EXP_PARAM_ACCESS |
         HWEvents::EXP_POS_ACCESS | HWEvents::GDS_GPR_LOCK;
-    HWEvents ExpPendingEvents = S.ET.getPendingEvents(EXP_CNT);
-    if (ExpPendingEvents & ExpCntDrainEvents)
+    if (S.ET.getPendingEvents(EXP_CNT) & ExpCntDrainEvents)
       W.add(EXP_CNT, 0);
   }
 
-  // Always-GDS: wait for a pending GDS operation.
-  if (TII.isAlwaysGDS(MI.getOpcode())) {
-    // Instructions that are isAlwaysGDS or have the gds modifier set will
-    // always have one of these events set:
-    static constexpr HWEvents GDSInstEvents =
-        HWEvents::GDS_ACCESS | HWEvents::GDS_GPR_LOCK;
-    HWEvents DsPendingEvents = S.ET.getPendingEvents(DS_CNT);
-    if (DsPendingEvents & GDSInstEvents) {
-      auto Pred = [&](const auto &R) {
-        return SIInstrInfo::isDS(*R.getMI()) &&
-               GDSInstEvents.contains(R.getKind());
-      };
-      waitForMatchingRecords(W, S, DS_CNT, /*DrainAll=*/false, Pred);
-    }
+  // Always-GDS: wait for a pending GDS operation. Instructions that are
+  // isAlwaysGDS or have the gds modifier set are the only ones with
+  // GDS_ACCESS (see getEventsFor), the only GDS event of DS_CNT (GDS_GPR_LOCK
+  // is on EXP_CNT).
+  if (TII.isAlwaysGDS(MI.getOpcode()) &&
+      S.ET.getPendingEvents(DS_CNT).contains(HWEvents::GDS_ACCESS)) {
+    // [TL iteration] Kind-only predicate.
+    auto Pred = [&](const EventTrackerRecord &R) {
+      return HWEvents(R.getKind()) == HWEvents::GDS_ACCESS;
+    };
+    waitForMatchingRecords(W, S, DS_CNT, /*DrainAll=*/false, Pred);
   }
 
   // VCCZ bug: a VCCZ-reading branch needs to wait for pending SMEM.
   if (SIInstrInfo::isCBranchVCCZRead(MI) && ST.hasReadVCCZBug()) {
-    HWEvents SmemPendingEvents = S.ET.getPendingEvents(SmemT);
     // SMEM is always out of order, so just insert the right wait directly.
-    if (SmemPendingEvents & HWEvents::SMEM_ACCESS) {
+    if (S.ET.getPendingEvents(SmemT).contains(HWEvents::SMEM_ACCESS)) {
       assert(willNeedWaitZero(S, SmemT));
       W.add(SmemT, 0);
     }
@@ -631,62 +639,70 @@ Waitcnt AMDGPUNewInsertWaitcnts::getAlwaysRequiredWaitsBefore(
   return W;
 }
 
-bool AMDGPUNewInsertWaitcnts::writesCallAddrOrDst(
-    const MachineInstr &P, const MachineInstr &Call) const {
-  // SIW:2400-2410: the callee address and, only if the callee is a register,
-  // the saved return address (WAW).
-  const MachineOperand &CallAddrOp = TII.getCalleeOperand(Call);
-  if (!CallAddrOp.isReg())
-    return false;
-
-  // Only explicit defs carry scores in the old pass (SIW:1020-1027).
-  const MachineOperand *RtnAddrOp =
-      TII.getNamedOperand(Call, AMDGPU::OpName::dst);
-  return any_of(P.defs(), [&](const MachineOperand &Def) {
-    return Def.isReg() &&
-           (TRI.regsOverlap(Def.getReg(), CallAddrOp.getReg()) ||
-            (RtnAddrOp && TRI.regsOverlap(Def.getReg(), RtnAddrOp->getReg())));
-  });
-}
-
-bool AMDGPUNewInsertWaitcnts::hasDependencyOn(
-    const DependencyQuery &Q, const MachineInstr &MI,
-    const EventTrackerRecord &R, const AMDGPUInstCounter &IC) const {
-  return hasRegDependencyOn(Q, MI, R, IC.getType()) ||
-         hasMemDependencyOn(Q, MI, *R.getMI());
-}
-
-bool AMDGPUNewInsertWaitcnts::hasRegDependencyOn(const DependencyQuery &Q,
-                                                 const MachineInstr &MI,
-                                                 const EventTrackerRecord &R,
-                                                 InstCounterType T) const {
+void AMDGPUNewInsertWaitcnts::addDependencyWaits(
+    Waitcnt &W, const State &S, const DependencyQuery &Q,
+    const MachineInstr &MI, const AMDGPUInstCounter &IC) const {
+  const InstCounterType T = IC.getType();
+#ifdef EXPENSIVE_CHECKS
+  const unsigned InitialWait = W.get(T);
+#endif
   const bool CheckLDSDirOnly =
       !Q.LDSDirOnlyUnits.empty() &&
-      HWEvents(R.getKind()) == HWEvents::EXP_LDS_ACCESS;
-  if (!Q.hasRegChecks() && !CheckLDSDirOnly)
-    return false;
+      S.ET.getPendingEvents(T).contains(HWEvents::EXP_LDS_ACCESS);
 
-  const MachineInstr &P = *R.getMI();
-  SmallVector<const MachineOperand *, 4> Tracked;
-  getOperandsTrackedByCounter(TII, TRI, MRI, P, T, Tracked);
+  const auto IsNotInOrderWrite = [&](const EventTrackerRecord &R) {
+    return regUnitsOverlap(R.getRegUnits(), Q.UnlessInOrderWriteUnits) &&
+           !isInOrderVGPRWrite(ST, MI, *R.getMI());
+  };
+  const auto IsLDSDirWrite = [&](const EventTrackerRecord &R) {
+    return HWEvents(R.getKind()) == HWEvents::EXP_LDS_ACCESS &&
+           regUnitsOverlap(R.getRegUnits(), Q.LDSDirOnlyUnits);
+  };
+  const auto IsMemDep = [&](const EventTrackerRecord &R) {
+    return hasMemDependencyOn(Q, MI, *R.getMI());
+  };
 
-  // Checked last, as only writes to the same register need it.
-  bool NeedsInOrderCheck = false;
-  for (const MachineOperand *TrackedOp : Tracked) {
-    const MCRegister Reg = TrackedOp->getReg().asMCReg();
-    if (Reg == AMDGPU::SCC) {
-      if (Q.ChecksSCC)
-        return true;
-      continue;
-    }
-    if (DependencyQuery::overlapsUnits(TRI, Q.AlwaysUnits, Reg) ||
-        (CheckLDSDirOnly &&
-         DependencyQuery::overlapsUnits(TRI, Q.LDSDirOnlyUnits, Reg)))
-      return true;
-    NeedsInOrderCheck |=
-        DependencyQuery::overlapsUnits(TRI, Q.UnlessInOrderWriteUnits, Reg);
+  // Each step below only tightens W[T], and waitForMatchingRecords stops at
+  // the first record that can't tighten it anymore, so the cheap steps go
+  // first.
+
+  // This is the fastest query as it uses the tracker's cache.
+  if (std::optional<unsigned> Wait =
+          S.ET.getWaitValueForYoungest(T, Q.AlwaysUnits))
+    W.add(T, waitFor(S, T, *Wait));
+
+  // Whether the writes are in order depends on the record, so a hinted timeline
+  // iteration is needed.
+  if (!Q.UnlessInOrderWriteUnits.empty()) {
+    waitForMatchingRecords(W, S, T, /*DrainAll=*/false, IsNotInOrderWrite,
+                           Q.UnlessInOrderWriteUnits);
   }
-  return NeedsInOrderCheck && !isInOrderVGPRWrite(ST, MI, P);
+
+  // Only EXP_LDS_ACCESS records conflict, so a hinted timeline iteration is
+  // needed.
+  if (CheckLDSDirOnly) {
+    waitForMatchingRecords(W, S, T, /*DrainAll=*/false, IsLDSDirWrite,
+                           Q.LDSDirOnlyUnits);
+  }
+
+  // Memory dependencies demand iteration as well.
+  if (Q.hasMemChecks())
+    waitForMatchingRecords(W, S, T, /*DrainAll=*/false, IsMemDep);
+
+#ifdef EXPENSIVE_CHECKS
+  // The cache lookup and the hinted timelines must find the same youngest
+  // record as a full scan of the timeline.
+  Waitcnt Expected;
+  Expected.set(T, InitialWait);
+  waitForMatchingRecords(
+      Expected, S, T, /*DrainAll=*/false, [&](const EventTrackerRecord &R) {
+        return regUnitsOverlap(R.getRegUnits(), Q.AlwaysUnits) ||
+               IsNotInOrderWrite(R) || (CheckLDSDirOnly && IsLDSDirWrite(R)) ||
+               IsMemDep(R);
+      });
+  assert(Expected.get(T) == W.get(T) &&
+         "cache-based dependency waits differ from a full timeline scan");
+#endif
 }
 
 bool AMDGPUNewInsertWaitcnts::hasMemDependencyOn(const DependencyQuery &Q,
@@ -841,8 +857,23 @@ void AMDGPUNewInsertWaitcnts::recordEvents(State &S, MachineInstr &MI) {
     return;
   }
 
-  for (HWEvents E : getEventsFor(MI, ST, IsExpertMode, IsTgSplit))
-    S.ET.record(MI, SingleHWEvent::encode(E));
+  const HWEvents Events = getEventsFor(MI, ST, IsExpertMode, IsTgSplit);
+  [[maybe_unused]] HWEvents RecordedEvents;
+  for (const AMDGPUInstCounter &IC : InstCounters) {
+    const HWEvents CounterEvents = Events & IC.getEvents();
+    if (!CounterEvents.any())
+      continue;
+    // The EventTracker merges records by MachineInstr only, so MI can have at
+    // most one event per counter.
+    assert(CounterEvents.size() == 1 &&
+           "MI has several events on the same counter");
+    RecordedEvents |= CounterEvents;
+
+    const InstCounterType T = IC.getType();
+    S.ET.record(T, MI, SingleHWEvent::encode(CounterEvents),
+                TrackedRegUnits.getRegUnits(MI, T));
+  }
+  assert(RecordedEvents == Events && "event has no counter");
 
   // For in-order counters, drain any records above the cap.
   for (const AMDGPUInstCounter &IC : InstCounters) {
@@ -914,7 +945,8 @@ void AMDGPUNewInsertWaitcnts::waitForAll(Waitcnt &W, const State &S,
 
 void AMDGPUNewInsertWaitcnts::waitForMatchingRecords(
     Waitcnt &W, const State &S, InstCounterType T, bool DrainAll,
-    function_ref<bool(const EventTrackerRecord &)> Pred) const {
+    function_ref<bool(const EventTrackerRecord &)> Pred,
+    ArrayRef<MCRegUnit> Hints) const {
   const unsigned CurWait = W.get(T);
   if (CurWait == 0)
     return; // nothing we do here can tighten the wait.
@@ -923,9 +955,8 @@ void AMDGPUNewInsertWaitcnts::waitForMatchingRecords(
   // visits the youngest records first. The first match has the minimum wait
   // value, i.e. the strongest wait any match would need: stop there.
   const bool WillNeedWaitZero = willNeedWaitZero(S, T);
-  for (const EventTrackerRecord &R : reverse(S.ET.getTimeline(T))) {
+  for (const EventTrackerRecord &R : reverse(S.ET.getTimeline(T, Hints))) {
     // Stop the visit if nothing we do here can tighten the wait.
-    // FIXME: Claude says this is dead code? Does early exit ever trigger?
     if (!DrainAll && R.getWaitValue() >= CurWait && !WillNeedWaitZero)
       return;
 
@@ -961,7 +992,7 @@ bool AMDGPUNewInsertWaitcnts::flatForcesZero(const State &S,
   if (PerInstCache && PerInstCache->HasPendingFlat) {
 #ifdef EXPENSIVE_CHECKS
     assert(*PerInstCache->HasPendingFlat ==
-               hasPendingFlat(S.ET, TII, IsTgSplit));
+           hasPendingFlat(S.ET, TII, IsTgSplit));
 #endif
     return *PerInstCache->HasPendingFlat;
   }
@@ -989,14 +1020,8 @@ unsigned AMDGPUNewInsertWaitcnts::waitFor(const State &S, InstCounterType T,
 }
 
 void AMDGPUNewInsertWaitcnts::walkBlock(
-    MachineBasicBlock &MBB,
-    DenseMap<const MachineBasicBlock *, State> &OutStates,
+    MachineBasicBlock &MBB, State &S, ArrayRef<const EventTracker *> Preds,
     const DenseSet<const MachineBasicBlock *> &ForceDrain, Solution &Sol) {
-  State &S = OutStates.at(&MBB);
-
-  SmallVector<const EventTracker *, 4> Preds;
-  for (const MachineBasicBlock *P : MBB.predecessors())
-    Preds.push_back(&OutStates.at(P).ET);
   S.ET.enterBlock(Preds);
   // TODO: AsyncMark state join too
 
@@ -1132,9 +1157,9 @@ bool AMDGPUNewInsertWaitcnts::isSafeToDeallocVGPRs(
   if (S.ET.isIndeterminate(STORE_CNT))
     return false;
 
-  HWEvents PendingStores = S.ET.getPendingEvents(STORE_CNT);
   bool HasStores = S.ET.count(STORE_CNT) > 0;
-  bool HasScratchStore = (PendingStores & HWEvents::SCRATCH_WRITE_ACCESS).any();
+  bool HasScratchStore =
+      S.ET.getPendingEvents(STORE_CNT).contains(HWEvents::SCRATCH_WRITE_ACCESS);
   return HasStores && !HasScratchStore;
 }
 

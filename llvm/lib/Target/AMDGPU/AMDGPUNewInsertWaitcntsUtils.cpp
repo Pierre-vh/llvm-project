@@ -122,17 +122,6 @@ bool isNextNonMetaEndpgm(MachineBasicBlock &MBB,
   }
 }
 
-bool definesAnyRUs(const SIRegisterInfo &TRI, const MachineInstr &MI,
-                   const DenseSet<MCRegUnit> &RUs) {
-  for (const MachineOperand &Def : MI.defs()) {
-    for (MCRegUnit RU : TRI.regunits(Def.getReg())) {
-      if (RUs.contains(RU))
-        return true;
-    }
-  }
-  return false;
-}
-
 bool trackedRegsOverlap(const SIRegisterInfo &TRI, MCRegister A, MCRegister B) {
   if (!A.isValid() || !B.isValid())
     return false;
@@ -143,14 +132,75 @@ bool trackedRegsOverlap(const SIRegisterInfo &TRI, MCRegister A, MCRegister B) {
   return TRI.regsOverlap(A, B);
 }
 
-bool DependencyQuery::overlapsUnits(const SIRegisterInfo &TRI,
-                                    ArrayRef<MCRegUnit> Units, MCRegister Reg) {
-  // Same rules as trackedRegsOverlap, with the checked side precomputed.
-  assert(Reg != AMDGPU::SCC && "SCC is not tracked with register units");
-  if (Units.empty() || !Reg.isValid() || !TRI.isInAllocatableClass(Reg))
-    return false;
-  return any_of(TRI.regunits(Reg),
-                [&](MCRegUnit U) { return binary_search(Units, U); });
+void sortUniqueRegUnits(SmallVectorImpl<MCRegUnit> &RegUnits) {
+  sort(RegUnits);
+  RegUnits.erase(unique(RegUnits), RegUnits.end());
+}
+
+void getTrackedRegUnits(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
+                        const MachineRegisterInfo &MRI, const MachineInstr &MI,
+                        InstCounterType T,
+                        SmallVectorImpl<MCRegUnit> &RegUnits) {
+  RegUnits.clear();
+  SmallVector<const MachineOperand *, 4> Tracked;
+  getOperandsTrackedByCounter(TII, TRI, MRI, MI, T, Tracked);
+  for (const MachineOperand *Op : Tracked) {
+    // Same filter as trackedRegsOverlap: only SCC and registers of an
+    // allocatable class can carry a dependency.
+    const MCRegister Reg = Op->getReg().asMCReg();
+    if (!Reg.isValid() ||
+        (Reg != AMDGPU::SCC && !TRI.isInAllocatableClass(Reg)))
+      continue;
+    append_range(RegUnits, TRI.regunits(Reg));
+  }
+  sortUniqueRegUnits(RegUnits);
+}
+
+void getCallAddrRegUnits(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
+                         const MachineInstr &Call,
+                         SmallVectorImpl<MCRegUnit> &RegUnits) {
+  RegUnits.clear();
+  const MachineOperand &CallAddrOp = TII.getCalleeOperand(Call);
+  if (!CallAddrOp.isReg())
+    return;
+
+  // The callee and return address are SGPRs of allocatable classes, so any
+  // record writing them has one of their register units.
+  append_range(RegUnits, TRI.regunits(CallAddrOp.getReg()));
+  if (const MachineOperand *RtnAddrOp =
+          TII.getNamedOperand(Call, AMDGPU::OpName::dst))
+    append_range(RegUnits, TRI.regunits(RtnAddrOp->getReg()));
+  sortUniqueRegUnits(RegUnits);
+}
+
+ArrayRef<MCRegUnit> TrackedRegUnitsCache::getRegUnits(const MachineInstr &MI,
+                                                      InstCounterType T) {
+  auto [It, Inserted] = Cache.try_emplace({&MI, T});
+  if (!Inserted)
+    return It->second;
+
+  SmallVector<MCRegUnit, 16> RegUnits;
+  getTrackedRegUnits(TII, TRI, MRI, MI, T, RegUnits);
+  if (!RegUnits.empty()) {
+    MCRegUnit *Storage = Alloc.Allocate<MCRegUnit>(RegUnits.size());
+    copy(RegUnits, Storage);
+    It->second = ArrayRef(Storage, RegUnits.size());
+  }
+  return It->second;
+}
+
+bool regUnitsOverlap(ArrayRef<MCRegUnit> A, ArrayRef<MCRegUnit> B) {
+  assert(is_sorted(A) && is_sorted(B));
+  const auto *I = A.begin(), *J = B.begin();
+  while (I != A.end() && J != B.end()) {
+    if (*I < *J)
+      ++I;
+    else if (*J < *I)
+      ++J;
+    else
+      return true;
+  }
+  return false;
 }
 
 /// \returns true if \p MI is a memory access that only increments the vector
@@ -342,14 +392,13 @@ DependencyQuery DependencyQuery::computeFor(const MachineInstr &MI,
 
     MCRegister CheckReg = getRegToCheck(MI, Op.getReg().asMCReg(), IC, ST,
                                         IsExpertMode, IsTgSplit);
-    if (CheckReg == AMDGPU::SCC) {
-      assert(Check == OperandCheck::Always);
-      Q.ChecksSCC = true;
+    // Skip registers that can't overlap anything in trackedRegsOverlap. SCC
+    // only overlaps itself, which its register unit handles.
+    if (!CheckReg.isValid() ||
+        (CheckReg != AMDGPU::SCC && !TRI.isInAllocatableClass(CheckReg)))
       continue;
-    }
-    // Skip registers that can't overlap anything in trackedRegsOverlap.
-    if (!CheckReg.isValid() || !TRI.isInAllocatableClass(CheckReg))
-      continue;
+    assert((CheckReg != AMDGPU::SCC || Check == OperandCheck::Always) &&
+           "SCC is only checked against every record");
 
     switch (Check) {
     case OperandCheck::Always:
@@ -365,13 +414,9 @@ DependencyQuery DependencyQuery::computeFor(const MachineInstr &MI,
       llvm_unreachable("handled above");
     }
   }
-  const auto SortUnique = [](SmallVectorImpl<MCRegUnit> &Units) {
-    sort(Units);
-    Units.erase(unique(Units), Units.end());
-  };
-  SortUnique(Q.AlwaysUnits);
-  SortUnique(Q.UnlessInOrderWriteUnits);
-  SortUnique(Q.LDSDirOnlyUnits);
+  sortUniqueRegUnits(Q.AlwaysUnits);
+  sortUniqueRegUnits(Q.UnlessInOrderWriteUnits);
+  sortUniqueRegUnits(Q.LDSDirOnlyUnits);
 
   // We only insert LOAD_CNT waits automatically for instructions that can
   // depend on a previous LDS DMA. We'll precisely check it later, this is just

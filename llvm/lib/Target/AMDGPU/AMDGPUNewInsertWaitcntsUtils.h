@@ -19,6 +19,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/MC/MCRegister.h"
+#include "llvm/Support/Allocator.h"
 #include <optional>
 
 namespace llvm {
@@ -69,10 +70,6 @@ getPrecedingWaitsBegin(MachineBasicBlock &MBB,
 bool isNextNonMetaEndpgm(MachineBasicBlock &MBB,
                          MachineBasicBlock::instr_iterator It);
 
-/// \returns true if \p MI defines any registers covered by \p RUs.
-bool definesAnyRUs(const SIRegisterInfo &TRI, const MachineInstr &MI,
-                   const DenseSet<MCRegUnit> &RUs);
-
 //===----------------------------------------------------------------------===//
 // Register and memory dependency helpers
 //===----------------------------------------------------------------------===//
@@ -82,15 +79,76 @@ bool definesAnyRUs(const SIRegisterInfo &TRI, const MachineInstr &MI,
 /// do. SCC is the only exception: it only overlaps with itself.
 bool trackedRegsOverlap(const SIRegisterInfo &TRI, MCRegister A, MCRegister B);
 
+/// Sets \p RegUnits to the sorted and unique register units of the records of
+/// \p MI on counter \p T (see \ref EventTracker::record): the register units
+/// of the operands returned by \ref getOperandsTrackedByCounter, for registers
+/// that can carry a dependency (see \ref trackedRegsOverlap). SCC is tracked
+/// with its register unit like any other register, which is fine as it only
+/// overlaps itself.
+///
+/// The register units are a function of (\p MI, \p T) only, and match the
+/// register units of \ref DependencyQuery, so that a dependency on a register
+/// is a cache lookup (see \ref EventTracker::getWaitValueForYoungest).
+void getTrackedRegUnits(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
+                        const MachineRegisterInfo &MRI, const MachineInstr &MI,
+                        InstCounterType T,
+                        SmallVectorImpl<MCRegUnit> &RegUnits);
+
+/// Sets \p RegUnits to the sorted and unique register units of the callee
+/// address of \p Call and, if the callee is a register, its saved return
+/// address: the registers whose pending SMEM writes \p Call must wait for
+/// (WAW, SIW:2400-2410). Only explicit defs carry scores in the old pass
+/// (SIW:1020-1027), like the register units of records. Empty if the callee is
+/// not a register.
+void getCallAddrRegUnits(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
+                         const MachineInstr &Call,
+                         SmallVectorImpl<MCRegUnit> &RegUnits);
+
+/// Per-function cache of \ref getTrackedRegUnits, which is a pure function of
+/// (MI, counter). The arrays it returns are owned by this object and stay
+/// valid for as long as it lives, so they can be stored in records of an
+/// \ref EventTracker (see \ref EventTracker::record). The same (MI, counter)
+/// always returns the same array.
+///
+/// The MachineInstrs must not be modified (or deleted) while the cache is in
+/// use.
+class TrackedRegUnitsCache {
+public:
+  TrackedRegUnitsCache(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
+                       const MachineRegisterInfo &MRI)
+      : TII(TII), TRI(TRI), MRI(MRI) {}
+
+  /// \returns the sorted and unique register units of the records of \p MI on
+  /// counter \p T. See \ref getTrackedRegUnits.
+  ArrayRef<MCRegUnit> getRegUnits(const MachineInstr &MI, InstCounterType T);
+
+private:
+  const SIInstrInfo &TII;
+  const SIRegisterInfo &TRI;
+  const MachineRegisterInfo &MRI;
+
+  DenseMap<std::pair<const MachineInstr *, InstCounterType>,
+           ArrayRef<MCRegUnit>>
+      Cache;
+  BumpPtrAllocator Alloc;
+};
+
+/// Sorts \p RegUnits and removes duplicates.
+void sortUniqueRegUnits(SmallVectorImpl<MCRegUnit> &RegUnits);
+
+/// \returns true if the sorted ranges \p A and \p B have a register unit in
+/// common.
+bool regUnitsOverlap(ArrayRef<MCRegUnit> A, ArrayRef<MCRegUnit> B);
+
 /// Per-(MI, counter) dependency check inputs that don't depend on the
 /// record being checked, nor on the state. This is computed once (see
-/// \ref computeFor) and then matched against each record on the counter's
-/// timeline.
+/// \ref computeFor) and then matched against the counter's timeline.
 ///
 /// The registers of MI that could conflict with an in-flight event on the
-/// counter are stored as sorted, unique register units, in one of the *Units
-/// fields depending on which records they are checked against. Only registers
-/// in an allocatable class are stored, and never SCC (see \ref ChecksSCC).
+/// counter are stored as sorted, unique register units (see
+/// \ref getTrackedRegUnits), in one of the *Units fields depending on which
+/// records they are checked against. Only registers in an allocatable class,
+/// and SCC, are stored.
 struct DependencyQuery {
   /// Registers checked against every record.
   SmallVector<MCRegUnit, 16> AlwaysUnits;
@@ -107,8 +165,6 @@ struct DependencyQuery {
   /// Only LDSDIR loads write a register asynchronously: every other EXP_CNT
   /// event locks registers that it reads, which is RAR for a use.
   SmallVector<MCRegUnit, 4> LDSDirOnlyUnits;
-  /// MI checks SCC on the counter.
-  bool ChecksSCC = false;
   /// MI may access LDS written by a pending LDS DMA (LOAD_CNT only).
   /// Conservative approximation used to avoid doing AA checks when they are
   /// clearly not needed.
@@ -131,8 +187,7 @@ struct DependencyQuery {
   /// \returns true if there are register checks that apply to records of
   /// every kind, i.e. other than \ref LDSDirOnlyUnits.
   bool hasRegChecks() const {
-    return ChecksSCC || !AlwaysUnits.empty() ||
-           !UnlessInOrderWriteUnits.empty();
+    return !AlwaysUnits.empty() || !UnlessInOrderWriteUnits.empty();
   }
   bool hasMemChecks() const { return MayDependOnLDSDMA || MayDependOnSMEMLoad; }
 
@@ -143,12 +198,6 @@ struct DependencyQuery {
            (!LDSDirOnlyUnits.empty() &&
             Pending.contains(HWEvents::EXP_LDS_ACCESS));
   }
-
-  /// \returns true if \p Reg overlaps a register unit of \p Units, with the
-  /// rules of \ref trackedRegsOverlap.
-  /// \pre \p Units is sorted and \p Reg is not SCC.
-  static bool overlapsUnits(const SIRegisterInfo &TRI,
-                            ArrayRef<MCRegUnit> Units, MCRegister Reg);
 };
 
 /// \returns true if the pending VGPR write of \p P lands in order with the
