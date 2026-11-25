@@ -329,6 +329,13 @@ HWEvents EventTracker::getPendingEvents(InstCounterType T) const {
   return Counters[T].PendingEventsCache;
 }
 
+bool EventTracker::empty() const {
+  return all_of(Counters, [](const CounterData &CD) {
+    return !CD.isTracked() ||
+           (CD.Timeline.empty() && CD.Count == 0 && !CD.IsIndeterminate);
+  });
+}
+
 void EventTracker::drainCappedRecords(InstCounterType T) {
   CounterData &CD = Counters[T];
   assert(CD.isTracked());

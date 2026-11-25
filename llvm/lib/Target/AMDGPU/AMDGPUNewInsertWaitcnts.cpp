@@ -145,12 +145,6 @@ private:
   /// loads (LOADCNT/vmcnt) at the end of \p MBB.
   bool shouldFlushPreheader(const State &S, const MachineBasicBlock &MBB);
 
-  /// \returns true if \p MI is S_ENDPGM or S_ENDPGM_SAVED.
-  static bool isEndPgm(const MachineInstr &MI) {
-    return MI.getOpcode() == AMDGPU::S_ENDPGM ||
-           MI.getOpcode() == AMDGPU::S_ENDPGM_SAVED;
-  }
-
   /// \returns true if sending the dealloc VGPRs message before an S_ENDPGM
   /// reached with state \p S is safe and useful: some store is in flight (the
   /// message lets the wave release its VGPRs while waiting for it) and none is
@@ -166,13 +160,6 @@ private:
   /// MBB is in \p ForceDrain, all InstCounters will be drained.
   Waitcnt getWaitsAtEnd(const State &S, const MachineBasicBlock &MBB,
                         const DenseSet<const MachineBasicBlock *> &ForceDrain);
-
-#ifndef NDEBUG
-  /// \returns true if nothing is in flight in \p S: every counter has an
-  /// empty timeline, a zero count and is not indeterminate. This must hold
-  /// right after the end wait of a block in ForceDrain.
-  bool isFullyDrained(const State &S) const;
-#endif
 
   /// Computes waits necessary before a certain point in a MBB.
   /// \param S the current State of a MBB.
@@ -267,14 +254,12 @@ private:
   /// Sets \p W[T] to 0 if anything is pending on \p T.
   void waitForAll(Waitcnt &W, const State &S, InstCounterType T);
 
-  /// Adds to \p W the wait on \p T for the youngest record matching \p Pred,
-  /// or a wait for 0 if \p DrainAll.
+  /// Adds to \p W the wait on \p T for the youngest record matching \p Pred.
   /// If \p Hints is not empty, only the records visited by
   /// \ref EventTracker::getTimeline with these hints are checked: \p Pred
   /// must imply that the record has one of the register units in \p Hints.
   void
   waitForMatchingRecords(Waitcnt &W, const State &S, InstCounterType T,
-                         bool DrainAll,
                          function_ref<bool(const EventTrackerRecord &)> Pred,
                          ArrayRef<MCRegUnit> Hints = {}) const;
 
@@ -331,6 +316,8 @@ void AMDGPUNewInsertWaitcnts::solve(Solution &Sol) {
   //
   // TODO: Unsure of how this works with AsyncMarks? Is it valid to just empty
   // the asyncmarks?
+  //
+  // TODO: Add a diagnostic when hitting a force drain?
   DenseSet<const MachineBasicBlock *> ForceDrain;
 
   // Only for retreating MBBs: Count how many times we changed the MBB so we can
@@ -341,6 +328,7 @@ void AMDGPUNewInsertWaitcnts::solve(Solution &Sol) {
   const unsigned TotalVisitBudget = Opts.GlobalLimit * RPO.getNumBlocks();
   bool WillForceDrain = false;
 
+  // FIXME: Do we even want to support this?
   // Short-circuit if we are doing a single RPO pass.
   if (Opts.IterationLimitForRetreatingBlocks == 0) {
     auto Retreating = RPO.getRetreatingBlocks();
@@ -441,28 +429,13 @@ bool AMDGPUNewInsertWaitcnts::shouldFlushPreheader(
   if (!StoreOnlyLoop && !LoadsUnused)
     return false;
 
-  // [TL iteration] Looking up each unit of UsedVectorUnits in the register
-  // unit cache instead would cost O(|UsedVectorUnits|), which is usually larger
-  // than the LOAD_CNT timeline.
-  // The register units of LOAD_CNT records are the units of their explicit
-  // vector defs, and UsedVectorUnits only has vector units, so this is
-  // equivalent to checking all explicit defs.
+  // NOTE: This is a bit ugly (nested loop) but is not on the hot path.
   return any_of(S.ET.getTimeline(LOAD_CNT), [&](const EventTrackerRecord &R) {
     return any_of(R.getRegUnits(), [&](MCRegUnit RU) {
       return L->UsedVectorUnits.contains(RU);
     });
   });
 }
-
-#ifndef NDEBUG
-bool AMDGPUNewInsertWaitcnts::isFullyDrained(const State &S) const {
-  return all_of(InstCounters, [&](const AMDGPUInstCounter &IC) {
-    InstCounterType T = IC.getType();
-    return S.ET.getTimeline(T).empty() && S.ET.count(T) == 0 &&
-           !S.ET.isIndeterminate(T);
-  });
-}
-#endif
 
 Waitcnt AMDGPUNewInsertWaitcnts::getWaitsAtEnd(
     const State &S, const MachineBasicBlock &MBB,
@@ -493,10 +466,9 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsBefore(const State &S,
   }
 
   if (Preceding.SeenLDSDirectWait) {
-    // [TL iteration] LDS DMAs are not tagged.
-    waitForMatchingRecords(
-        W, S, LOAD_CNT, /*DrainAll=*/false,
-        [&](const auto &R) { return TII.isNonAsyncLdsDmaWrite(*R.getMI()); });
+    waitForMatchingRecords(W, S, LOAD_CNT, [&](const auto &R) {
+      return TII.isNonAsyncLdsDmaWrite(*R.getMI());
+    });
   }
 
   // TODO: WAIT_ASYNCMARK in the preceding waits (App. B).
@@ -529,8 +501,7 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsRequiredBy(const State &S,
       };
       // Empty hints would scan the whole timeline.
       if (!CallUnits.empty())
-        waitForMatchingRecords(W, S, SmemT, /*DrainAll=*/false, Pred,
-                               CallUnits);
+        waitForMatchingRecords(W, S, SmemT, Pred, CallUnits);
     }
     return W;
   }
@@ -579,7 +550,7 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsRequiredBy(const State &S,
     auto Pred = [&](const EventTrackerRecord &R) {
       return HWEvents(R.getKind()) == HWEvents::GDS_ACCESS;
     };
-    waitForMatchingRecords(W, S, DS_CNT, /*DrainAll=*/false, Pred);
+    waitForMatchingRecords(W, S, DS_CNT, Pred);
   }
 
   // VCCZ bug: a VCCZ-reading branch needs to wait for pending SMEM.
@@ -674,32 +645,30 @@ void AMDGPUNewInsertWaitcnts::addDependencyWaits(
   // Whether the writes are in order depends on the record, so a hinted timeline
   // iteration is needed.
   if (!Q.UnlessInOrderWriteUnits.empty()) {
-    waitForMatchingRecords(W, S, T, /*DrainAll=*/false, IsNotInOrderWrite,
+    waitForMatchingRecords(W, S, T, IsNotInOrderWrite,
                            Q.UnlessInOrderWriteUnits);
   }
 
   // Only EXP_LDS_ACCESS records conflict, so a hinted timeline iteration is
   // needed.
   if (CheckLDSDirOnly) {
-    waitForMatchingRecords(W, S, T, /*DrainAll=*/false, IsLDSDirWrite,
-                           Q.LDSDirOnlyUnits);
+    waitForMatchingRecords(W, S, T, IsLDSDirWrite, Q.LDSDirOnlyUnits);
   }
 
   // Memory dependencies demand iteration as well.
   if (Q.hasMemChecks())
-    waitForMatchingRecords(W, S, T, /*DrainAll=*/false, IsMemDep);
+    waitForMatchingRecords(W, S, T, IsMemDep);
 
 #ifdef EXPENSIVE_CHECKS
   // The cache lookup and the hinted timelines must find the same youngest
   // record as a full scan of the timeline.
   Waitcnt Expected;
   Expected.set(T, InitialWait);
-  waitForMatchingRecords(
-      Expected, S, T, /*DrainAll=*/false, [&](const EventTrackerRecord &R) {
-        return regUnitsOverlap(R.getRegUnits(), Q.AlwaysUnits) ||
-               IsNotInOrderWrite(R) || (CheckLDSDirOnly && IsLDSDirWrite(R)) ||
-               IsMemDep(R);
-      });
+  waitForMatchingRecords(Expected, S, T, [&](const EventTrackerRecord &R) {
+    return regUnitsOverlap(R.getRegUnits(), Q.AlwaysUnits) ||
+           IsNotInOrderWrite(R) || (CheckLDSDirOnly && IsLDSDirWrite(R)) ||
+           IsMemDep(R);
+  });
   assert(Expected.get(T) == W.get(T) &&
          "cache-based dependency waits differ from a full timeline scan");
 #endif
@@ -944,7 +913,7 @@ void AMDGPUNewInsertWaitcnts::waitForAll(Waitcnt &W, const State &S,
 }
 
 void AMDGPUNewInsertWaitcnts::waitForMatchingRecords(
-    Waitcnt &W, const State &S, InstCounterType T, bool DrainAll,
+    Waitcnt &W, const State &S, InstCounterType T,
     function_ref<bool(const EventTrackerRecord &)> Pred,
     ArrayRef<MCRegUnit> Hints) const {
   const unsigned CurWait = W.get(T);
@@ -957,16 +926,13 @@ void AMDGPUNewInsertWaitcnts::waitForMatchingRecords(
   const bool WillNeedWaitZero = willNeedWaitZero(S, T);
   for (const EventTrackerRecord &R : reverse(S.ET.getTimeline(T, Hints))) {
     // Stop the visit if nothing we do here can tighten the wait.
-    if (!DrainAll && R.getWaitValue() >= CurWait && !WillNeedWaitZero)
+    if (R.getWaitValue() >= CurWait && !WillNeedWaitZero)
       return;
 
     if (!Pred(R))
       continue;
 
-    if (DrainAll)
-      W.add(T, 0);
-    else
-      W.add(T, waitFor(S, T, R.getWaitValue()));
+    W.add(T, waitFor(S, T, R.getWaitValue()));
     return;
   }
 }
@@ -1085,7 +1051,7 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
     // A forced drain must leave nothing in flight, e.g. if getAllZeroWaitcnt
     // misses a counter. Checked before the terminator records its own events.
     assert((MI.getIterator() != MBB.getFirstTerminator() ||
-            !ForceDrain.contains(&MBB) || isFullyDrained(S)) &&
+            !ForceDrain.contains(&MBB) || S.ET.empty()) &&
            "forced drain left events in flight");
 
     // Need S_NOP between the forced wait after an always-GDS instruction and
@@ -1122,7 +1088,7 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
 
     Waitcnt W = getWaitsBefore(S, /*MI=*/nullptr, Preceding, Extra);
     applyWait(S, W);
-    assert((!ForceDrain.contains(&MBB) || isFullyDrained(S)) &&
+    assert((!ForceDrain.contains(&MBB) || S.ET.empty()) &&
            "forced drain left events in flight");
 
     Sol[MBB].AtEnd = W;

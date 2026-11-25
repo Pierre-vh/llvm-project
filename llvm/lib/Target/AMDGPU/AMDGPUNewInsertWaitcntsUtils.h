@@ -64,6 +64,9 @@ MachineBasicBlock::instr_iterator
 getPrecedingWaitsBegin(MachineBasicBlock &MBB,
                        MachineBasicBlock::instr_iterator It);
 
+/// \returns true if \p MI is S_ENDPGM or S_ENDPGM_SAVED.
+bool isEndPgm(const MachineInstr &MI);
+
 /// \returns true if the first non-meta instruction at or after \p It is
 /// S_ENDPGM, continuing into the next blocks in layout order when the end of
 /// \p MBB is reached.
@@ -81,10 +84,10 @@ bool trackedRegsOverlap(const SIRegisterInfo &TRI, MCRegister A, MCRegister B);
 
 /// Sets \p RegUnits to the sorted and unique register units of the records of
 /// \p MI on counter \p T (see \ref EventTracker::record): the register units
-/// of the operands returned by \ref getOperandsTrackedByCounter, for registers
-/// that can carry a dependency (see \ref trackedRegsOverlap). SCC is tracked
-/// with its register unit like any other register, which is fine as it only
-/// overlaps itself.
+/// of the operands that \p MI makes dependent on the completion of its event
+/// on \p T, for registers that can carry a dependency (see
+/// \ref trackedRegsOverlap). SCC is tracked with its register unit like any
+/// other register, which is fine as it only overlaps itself.
 ///
 /// The register units are a function of (\p MI, \p T) only, and match the
 /// register units of \ref DependencyQuery, so that a dependency on a register
@@ -132,9 +135,6 @@ private:
       Cache;
   BumpPtrAllocator Alloc;
 };
-
-/// Sorts \p RegUnits and removes duplicates.
-void sortUniqueRegUnits(SmallVectorImpl<MCRegUnit> &RegUnits);
 
 /// \returns true if the sorted ranges \p A and \p B have a register unit in
 /// common.
@@ -208,35 +208,6 @@ struct DependencyQuery {
 /// VGPRs in order.
 bool isInOrderVGPRWrite(const GCNSubtarget &ST, const MachineInstr &MI,
                         const MachineInstr &P);
-
-/// Collects in \p Ops the operands of \p MI whose registers stay in use by
-/// the hardware after \p MI issues, until EXP_CNT is decremented for \p MI:
-/// the sources of stores, exports and GDS operations, and the destination of
-/// LDS direct loads. Writing one of those registers before the counter
-/// decrements is a write-after-read hazard.
-void getEXPCntLockedOperands(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
-                             const MachineRegisterInfo &MRI,
-                             const MachineInstr &MI,
-                             SmallVectorImpl<const MachineOperand *> &Ops);
-
-/// Collects in \p Ops the operands of \p MI whose registers depend on the
-/// completion of \p MI on counter \p T, i.e. the registers a later
-/// instruction must wait on \p T for before accessing them:
-///  - EXP_CNT: see \ref getEXPCntLockedOperands.
-///  - LOAD_CNT, SAMPLE_CNT, BVH_CNT: the explicit vector register defs.
-///  - Other counters: all explicit defs.
-/// Implicit operands are excluded because on memory instructions they only
-/// model super-register liveness.
-void getOperandsTrackedByCounter(const SIInstrInfo &TII,
-                                 const SIRegisterInfo &TRI,
-                                 const MachineRegisterInfo &MRI,
-                                 const MachineInstr &MI, InstCounterType T,
-                                 SmallVectorImpl<const MachineOperand *> &Ops);
-
-/// \returns true if \p MI has an LDS or flat memory operand, i.e. may access
-/// LDS according to its memory operands. Necessary for
-/// \ref mayAccessLDSWrittenByDMA to return true.
-bool hasLDSOrFlatMemOperand(const MachineInstr &MI);
 
 /// \returns true if \p MI may access LDS memory written by the LDS DMA
 /// instruction \p DMA. Only LDS and flat memory operands of \p MI are

@@ -105,6 +105,11 @@ getPrecedingWaitsBegin(MachineBasicBlock &MBB,
   return Begin;
 }
 
+bool isEndPgm(const MachineInstr &MI) {
+  return MI.getOpcode() == AMDGPU::S_ENDPGM ||
+         MI.getOpcode() == AMDGPU::S_ENDPGM_SAVED;
+}
+
 bool isNextNonMetaEndpgm(MachineBasicBlock &MBB,
                          MachineBasicBlock::instr_iterator It) {
   MachineFunction::iterator BlockIt = MBB.getIterator();
@@ -132,9 +137,112 @@ bool trackedRegsOverlap(const SIRegisterInfo &TRI, MCRegister A, MCRegister B) {
   return TRI.regsOverlap(A, B);
 }
 
-void sortUniqueRegUnits(SmallVectorImpl<MCRegUnit> &RegUnits) {
+/// Sorts \p RegUnits and removes duplicates.
+static void sortUniqueRegUnits(SmallVectorImpl<MCRegUnit> &RegUnits) {
   sort(RegUnits);
   RegUnits.erase(unique(RegUnits), RegUnits.end());
+}
+
+/// Collects in \p Ops the operands of \p MI whose registers stay in use by
+/// the hardware after \p MI issues, until EXP_CNT is decremented for \p MI:
+/// the sources of stores, exports and GDS operations, and the destination of
+/// LDS direct loads. Writing one of those registers before the counter
+/// decrements is a write-after-read hazard.
+static void
+getEXPCntLockedOperands(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
+                        const MachineRegisterInfo &MRI, const MachineInstr &MI,
+                        SmallVectorImpl<const MachineOperand *> &Ops) {
+  const auto AddNamed = [&](AMDGPU::OpName Name) {
+    if (const MachineOperand *Op = TII.getNamedOperand(MI, Name))
+      Ops.push_back(Op);
+  };
+  const auto AddVectorUses = [&]() {
+    for (const MachineOperand &Op : MI.all_uses())
+      if (TRI.isVectorRegister(MRI, Op.getReg()))
+        Ops.push_back(&Op);
+  };
+
+  if (SIInstrInfo::isDS(MI) && MI.mayLoadOrStore()) {
+    // GDS operations protect their address, like exports.
+    AddNamed(AMDGPU::OpName::addr);
+    if (MI.mayStore()) {
+      AddNamed(AMDGPU::OpName::data0);
+      AddNamed(AMDGPU::OpName::data1);
+    } else if (SIInstrInfo::isAtomicRet(MI) && !SIInstrInfo::isGWS(MI) &&
+               MI.getOpcode() != AMDGPU::DS_APPEND &&
+               MI.getOpcode() != AMDGPU::DS_CONSUME &&
+               MI.getOpcode() != AMDGPU::DS_ORDERED_COUNT) {
+      AddVectorUses();
+    }
+    return;
+  }
+
+  if (SIInstrInfo::isFLAT(MI)) {
+    if (MI.mayStore() || SIInstrInfo::isAtomicRet(MI))
+      AddNamed(AMDGPU::OpName::data);
+    return;
+  }
+
+  if (SIInstrInfo::isMIMG(MI) || SIInstrInfo::isMUBUF(MI)) {
+    if (MI.mayStore())
+      Ops.push_back(&MI.getOperand(0));
+    else if (SIInstrInfo::isAtomicRet(MI))
+      AddNamed(AMDGPU::OpName::data);
+    return;
+  }
+
+  if (SIInstrInfo::isMTBUF(MI)) {
+    if (MI.mayStore())
+      Ops.push_back(&MI.getOperand(0));
+    return;
+  }
+
+  if (SIInstrInfo::isLDSDIR(MI)) {
+    AddNamed(AMDGPU::OpName::vdst);
+    return;
+  }
+
+  // Exports: the destination registers are temporaries that may be used as
+  // sources after export patching, so they are locked too.
+  if (SIInstrInfo::isEXP(MI)) {
+    for (const MachineOperand &Def : MI.all_defs())
+      if (TRI.isVGPR(MRI, Def.getReg()))
+        Ops.push_back(&Def);
+  }
+  AddVectorUses();
+}
+
+/// Collects in \p Ops the operands of \p MI whose registers depend on the
+/// completion of \p MI on counter \p T, i.e. the registers a later
+/// instruction must wait on \p T for before accessing them:
+///  - EXP_CNT: see \ref getEXPCntLockedOperands.
+///  - LOAD_CNT, SAMPLE_CNT, BVH_CNT: the explicit vector register defs.
+///  - Other counters: all explicit defs.
+/// Implicit operands are excluded because on memory instructions they only
+/// model super-register liveness.
+static void
+getOperandsTrackedByCounter(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
+                            const MachineRegisterInfo &MRI,
+                            const MachineInstr &MI, InstCounterType T,
+                            SmallVectorImpl<const MachineOperand *> &Ops) {
+  if (T == EXP_CNT) {
+    getEXPCntLockedOperands(TII, TRI, MRI, MI, Ops);
+    return;
+  }
+
+  // Track implicit SCC operand from S_BARRIER instructions.
+  if (T == KM_CNT && SIInstrInfo::isSBarrierSCCWrite(MI.getOpcode())) {
+    if (const MachineOperand *SCCDef =
+            MI.findRegisterDefOperand(AMDGPU::SCC, /*TRI=*/nullptr))
+      Ops.push_back(SCCDef);
+    return;
+  }
+
+  const bool VectorOnly = T == LOAD_CNT || T == SAMPLE_CNT || T == BVH_CNT;
+  for (const MachineOperand &Def : MI.defs()) {
+    if (!VectorOnly || TRI.isVectorRegister(MRI, Def.getReg()))
+      Ops.push_back(&Def);
+  }
 }
 
 void getTrackedRegUnits(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
@@ -373,6 +481,18 @@ static MCRegister getRegToCheck(const MachineInstr &MI, MCRegister Reg,
   return Events.size() > 1 ? Reg32 : Reg;
 }
 
+static bool isLDSOrFlatMemOperand(const MachineMemOperand *MMO) {
+  unsigned AS = MMO->getAddrSpace();
+  return AS == AMDGPUAS::LOCAL_ADDRESS || AS == AMDGPUAS::FLAT_ADDRESS;
+}
+
+/// \returns true if \p MI has an LDS or flat memory operand, i.e. may access
+/// LDS according to its memory operands. Necessary for
+/// \ref mayAccessLDSWrittenByDMA to return true.
+static bool hasLDSOrFlatMemOperand(const MachineInstr &MI) {
+  return any_of(MI.memoperands(), isLDSOrFlatMemOperand);
+}
+
 DependencyQuery DependencyQuery::computeFor(const MachineInstr &MI,
                                             const AMDGPUInstCounter &IC,
                                             const GCNSubtarget &ST,
@@ -433,104 +553,6 @@ DependencyQuery DependencyQuery::computeFor(const MachineInstr &MI,
   }
 
   return Q;
-}
-
-void getEXPCntLockedOperands(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
-                             const MachineRegisterInfo &MRI,
-                             const MachineInstr &MI,
-                             SmallVectorImpl<const MachineOperand *> &Ops) {
-  const auto AddNamed = [&](AMDGPU::OpName Name) {
-    if (const MachineOperand *Op = TII.getNamedOperand(MI, Name))
-      Ops.push_back(Op);
-  };
-  const auto AddVectorUses = [&]() {
-    for (const MachineOperand &Op : MI.all_uses())
-      if (TRI.isVectorRegister(MRI, Op.getReg()))
-        Ops.push_back(&Op);
-  };
-
-  if (SIInstrInfo::isDS(MI) && MI.mayLoadOrStore()) {
-    // GDS operations protect their address, like exports.
-    AddNamed(AMDGPU::OpName::addr);
-    if (MI.mayStore()) {
-      AddNamed(AMDGPU::OpName::data0);
-      AddNamed(AMDGPU::OpName::data1);
-    } else if (SIInstrInfo::isAtomicRet(MI) && !SIInstrInfo::isGWS(MI) &&
-               MI.getOpcode() != AMDGPU::DS_APPEND &&
-               MI.getOpcode() != AMDGPU::DS_CONSUME &&
-               MI.getOpcode() != AMDGPU::DS_ORDERED_COUNT) {
-      AddVectorUses();
-    }
-    return;
-  }
-
-  if (SIInstrInfo::isFLAT(MI)) {
-    if (MI.mayStore() || SIInstrInfo::isAtomicRet(MI))
-      AddNamed(AMDGPU::OpName::data);
-    return;
-  }
-
-  if (SIInstrInfo::isMIMG(MI) || SIInstrInfo::isMUBUF(MI)) {
-    if (MI.mayStore())
-      Ops.push_back(&MI.getOperand(0));
-    else if (SIInstrInfo::isAtomicRet(MI))
-      AddNamed(AMDGPU::OpName::data);
-    return;
-  }
-
-  if (SIInstrInfo::isMTBUF(MI)) {
-    if (MI.mayStore())
-      Ops.push_back(&MI.getOperand(0));
-    return;
-  }
-
-  if (SIInstrInfo::isLDSDIR(MI)) {
-    AddNamed(AMDGPU::OpName::vdst);
-    return;
-  }
-
-  // Exports: the destination registers are temporaries that may be used as
-  // sources after export patching, so they are locked too.
-  if (SIInstrInfo::isEXP(MI)) {
-    for (const MachineOperand &Def : MI.all_defs())
-      if (TRI.isVGPR(MRI, Def.getReg()))
-        Ops.push_back(&Def);
-  }
-  AddVectorUses();
-}
-
-void getOperandsTrackedByCounter(const SIInstrInfo &TII,
-                                 const SIRegisterInfo &TRI,
-                                 const MachineRegisterInfo &MRI,
-                                 const MachineInstr &MI, InstCounterType T,
-                                 SmallVectorImpl<const MachineOperand *> &Ops) {
-  if (T == EXP_CNT) {
-    getEXPCntLockedOperands(TII, TRI, MRI, MI, Ops);
-    return;
-  }
-
-  // Track implicit SCC operand from S_BARRIER instructions.
-  if (T == KM_CNT && SIInstrInfo::isSBarrierSCCWrite(MI.getOpcode())) {
-    if (const MachineOperand *SCCDef =
-            MI.findRegisterDefOperand(AMDGPU::SCC, /*TRI=*/nullptr))
-      Ops.push_back(SCCDef);
-    return;
-  }
-
-  const bool VectorOnly = T == LOAD_CNT || T == SAMPLE_CNT || T == BVH_CNT;
-  for (const MachineOperand &Def : MI.defs()) {
-    if (!VectorOnly || TRI.isVectorRegister(MRI, Def.getReg()))
-      Ops.push_back(&Def);
-  }
-}
-
-static bool isLDSOrFlatMemOperand(const MachineMemOperand *MMO) {
-  unsigned AS = MMO->getAddrSpace();
-  return AS == AMDGPUAS::LOCAL_ADDRESS || AS == AMDGPUAS::FLAT_ADDRESS;
-}
-
-bool hasLDSOrFlatMemOperand(const MachineInstr &MI) {
-  return any_of(MI.memoperands(), isLDSOrFlatMemOperand);
 }
 
 bool mayAccessLDSWrittenByDMA(AAResults *AA, const MachineInstr &MI,

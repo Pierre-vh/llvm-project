@@ -105,6 +105,7 @@ struct RecordImpl {
 /// EventTracker.
 struct CounterData {
   using TimelineTy = SmallVector<RecordImpl, 8>;
+  using RegUnitCacheTy = DenseMap<MCRegUnit, uint32_t>;
 
   /// Info about the counter. If nullptr, then this CounterData is invalid and
   /// represents a counter not being tracked.
@@ -125,8 +126,6 @@ struct CounterData {
   /// Cached pending events. Updated when recording new events, recomputed
   /// whenever events are removed.
   HWEvents PendingEventsCache;
-
-  using RegUnitCacheTy = DenseMap<MCRegUnit, uint32_t>;
 
   /// Map of register unit -> Stamp of the youngest record that has that
   /// register unit. Only contains register units of records in
@@ -171,14 +170,10 @@ public:
                      const et_detail::CounterData &CD)
       : Record(&Record), CD(&CD) {}
 
-  /// \returns the MachineInstr that originated this record.
   MachineInstr *getMI() const { return Record->MI; }
-
-  /// \returns the kind of record this is, as a \ref SingleHWEvent.
   SingleHWEvent getKind() const { return Record->Kind; }
 
-  /// \returns the sorted and unique register units that depend on this
-  /// record's event.
+  /// \returns the sorted and unique RUs that depend on this record's event.
   ArrayRef<MCRegUnit> getRegUnits() const { return Record->RegUnits; }
 
   /// \returns the largest wait value N such that waiting for the counter to
@@ -313,6 +308,10 @@ public:
 
   /// \returns the set of pending HWEvents for \p T.
   HWEvents getPendingEvents(InstCounterType T) const;
+
+  /// \returns true if nothing is in flight: every tracked counter has an empty
+  /// timeline, a zero count and is not indeterminate.
+  bool empty() const;
 
   /// Drain all records of \p T that have a wait value >= the cap of \p T.
   void drainCappedRecords(InstCounterType T);
