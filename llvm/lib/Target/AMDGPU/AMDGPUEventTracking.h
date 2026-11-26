@@ -306,6 +306,19 @@ public:
   /// If \p N = 0, then \p T is no longer in the indeterminate state.
   void drain(InstCounterType T, unsigned N = 0);
 
+  /// Removes every record of \p T matching \p Pred, wherever it is in the
+  /// timeline. Wait values of the remaining records, \ref count and the clock
+  /// are unchanged.
+  ///
+  /// This is sound because wait values are derived from the clock (see the
+  /// file header): removing a record never changes the wait values of the
+  /// others. \ref doCompaction relies on the same property.
+  ///
+  /// \pre Every removed record has completed on every path where it exists.
+  /// The caller is responsible for this: the tracker cannot check it.
+  void drainIf(InstCounterType T,
+               function_ref<bool(const EventTrackerRecord &)> Pred);
+
   /// Performs compaction of the timeline.
   /// Any record that is not marked as "unique", and is shadowed fully by newer
   /// records is deleted. The remaining timeline will only contain unique

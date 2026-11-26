@@ -211,6 +211,16 @@ private:
   /// are ignored. The only caller of EventTracker::drain.
   void applyWait(State &S, const Waitcnt &W);
 
+  /// Applies to X_CNT the side effects of a wait for \p Val on \p T that was
+  /// just applied: SMEM and VMEM address translations complete before the
+  /// SMEM and VMEM accesses themselves (SIW:1527-1539).
+  void applyImpliedXcntWait(State &S, InstCounterType T, unsigned Val);
+
+  /// Removes from \p S the SCC writes of the S_BARRIER_SIGNAL_ISFIRST_IMM
+  /// instructions on the same barrier as the S_BARRIER_WAIT \p MI, which waits
+  /// for them to land (SIW:1483-1500).
+  void clearBarrierSCCWrites(State &S, const MachineInstr &MI);
+
   /// Records the events of \p MI into \p S.
   void recordEvents(State &S, MachineInstr &MI);
 
@@ -808,17 +818,75 @@ void AMDGPUNewInsertWaitcnts::applyWait(State &S, const Waitcnt &W) {
     if (Val != 0 && isOutOfOrder(S, T))
       continue;
     S.ET.drain(T, Val);
+    applyImpliedXcntWait(S, T, Val);
   }
   // TODO: ASYNCMARK state update (App. B).
 }
 
+void AMDGPUNewInsertWaitcnts::applyImpliedXcntWait(State &S, InstCounterType T,
+                                                   unsigned Val) {
+  if (!ST.hasWaitXcnt())
+    return;
+
+  // X_CNT never has both groups pending (see walkBlock), so the group below is
+  // the only one pending and the whole counter can be drained.
+  const HWEvents XcntEvents = S.ET.getPendingEvents(X_CNT);
+
+  // KM_CNT == 0: every SMEM has completed, and so have their translations.
+  if (T == KM_CNT && Val == 0 && XcntEvents.contains(HWEvents::SMEM_GROUP)) {
+    S.ET.drain(X_CNT, 0);
+    return;
+  }
+
+  // LOAD_CNT == Val with no store pending: at most Val VMEM accesses, and thus
+  // VMEM translations, are outstanding.
+  const bool StoresPending =
+      S.ET.getPendingEvents(STORE_CNT).any() || S.ET.isIndeterminate(STORE_CNT);
+  if (T == LOAD_CNT && XcntEvents.contains(HWEvents::VMEM_GROUP) &&
+      !StoresPending)
+    S.ET.drain(X_CNT, Val);
+}
+
+void AMDGPUNewInsertWaitcnts::clearBarrierSCCWrites(State &S,
+                                                    const MachineInstr &MI) {
+  assert(MI.getOpcode() == AMDGPU::S_BARRIER_WAIT);
+  if (!S.ET.getPendingEvents(KM_CNT).contains(HWEvents::SCC_WRITE))
+    return;
+
+  // Deviation from the old pass: it only tracks the last SCC write. Here, every
+  // matching SCC write is removed.
+  const int64_t BarrierId = MI.getOperand(0).getImm();
+  S.ET.drainIf(KM_CNT, [&](const EventTrackerRecord &R) {
+    const MachineInstr &P = *R.getMI();
+    return HWEvents(R.getKind()) == HWEvents::SCC_WRITE &&
+           P.getOpcode() == AMDGPU::S_BARRIER_SIGNAL_ISFIRST_IMM &&
+           P.getOperand(0).getImm() == BarrierId;
+  });
+
+  // drainIf leaves the count alone. If nothing is left, KM_CNT is empty, like
+  // in the old pass when the SCC write was the only pending KM_CNT event. This
+  // relies on no KM_CNT event being untracked: barrier signals that write SCC
+  // are never compacted away (see recordNeedsIdentity), and an older record of
+  // any other kind is only compacted away while a younger one of the same kind
+  // remains.
+  if (S.ET.getTimeline(KM_CNT).empty() && !S.ET.isIndeterminate(KM_CNT))
+    S.ET.drain(KM_CNT, 0);
+}
+
 void AMDGPUNewInsertWaitcnts::recordEvents(State &S, MachineInstr &MI) {
+  // Instructions that implicitly drain X_CNT, after MI's own events are
+  // recorded (SIW:2749-2752).
+  const bool DrainsXcnt =
+      ST.hasWaitXcnt() && ST.isXNACKEnabled() && SIInstrInfo::isXcntDrain(MI);
+
   if (MI.isCall()) {
     // State-only drain, no wait emitted: the callee's entry S_WAITCNT 0 covers
     // every counter except STORE. The callee may leave stores in flight
     // (SIW:2758-2761).
     applyWait(S, getAllZeroWaitcnt());
     setStateOnFunctionEntryOrReturn(S); // T6
+    if (DrainsXcnt)
+      S.ET.drain(X_CNT, 0);
     return;
   }
 
@@ -878,6 +946,9 @@ void AMDGPUNewInsertWaitcnts::recordEvents(State &S, MachineInstr &MI) {
                 TII.getNamedOperand(MI, AMDGPU::OpName::waitexp)->getImm());
     applyWait(S, WaitExp);
   }
+
+  if (DrainsXcnt)
+    S.ET.drain(X_CNT, 0);
 
   // TODO: ASYNCMARK push (App. B).
 }
@@ -1007,6 +1078,18 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
     MachineBasicBlock &MBB, State &S, ArrayRef<const EventTracker *> Preds,
     const DenseSet<const MachineBasicBlock *> &ForceDrain, Solution &Sol) {
   S.ET.enterBlock(Preds);
+
+  // X_CNT never has both SMEM and VMEM translations pending:
+  //  - On a single path, the hardware waits for the translations of one group
+  //    before issuing an operation of the other (see recordEvents).
+  //  - X_CNT events only exist with XNACK enabled (see getEventsFor), and then
+  //    every branch drains X_CNT (SIInstrInfo::isXcntDrain). So at a join, only
+  //    the predecessor that falls through can have translations pending.
+  // applyImpliedXcntWait and recordEvents rely on this to drain X_CNT entirely.
+  assert((!ST.hasWaitXcnt() ||
+          !(S.ET.getPendingEvents(X_CNT).contains(HWEvents::SMEM_GROUP) &&
+            S.ET.getPendingEvents(X_CNT).contains(HWEvents::VMEM_GROUP))) &&
+         "X_CNT has both SMEM and VMEM translations pending at a join");
   // TODO: AsyncMark state join too
 
   bool IsEntryWithWaits = MBB.isEntryBlock() && EntryBlocksNeedWaits;
@@ -1031,6 +1114,12 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
 
     if (isNonWaitcntMetaInst(MI))
       continue;
+
+    // S_BARRIER_WAIT guarantees that the SCC writes of the barrier signals it
+    // waits for have landed, so it does not need to wait for them
+    // (SIW:2411-2412).
+    if (MI.getOpcode() == AMDGPU::S_BARRIER_WAIT)
+      clearBarrierSCCWrites(S, MI);
 
     // The first part of the loop computes dependencies without changing the TL.
     // Enable the per-inst cache.

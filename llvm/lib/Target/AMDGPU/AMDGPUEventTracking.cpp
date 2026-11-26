@@ -292,6 +292,39 @@ void EventTracker::drain(InstCounterType T, unsigned N) {
 #endif
 }
 
+void EventTracker::drainIf(
+    InstCounterType T, function_ref<bool(const EventTrackerRecord &)> Pred) {
+  CounterData &CD = Counters[T];
+  assert(CD.isTracked());
+
+  auto *RmBegin = remove_if(CD.Timeline, [&](const RecordImpl &R) {
+    if (!Pred(EventTrackerRecord(R, CD)))
+      return false;
+    LLVM_DEBUG({
+      dbgs() << "[EventTracker] DrainIf " << getInstCounterName(T)
+             << ": removing ";
+      EventTrackerRecord(R, CD).print(dbgs());
+    });
+    return true;
+  });
+  if (RmBegin == CD.Timeline.end())
+    return;
+
+  // remove_if is stable, so the timeline stays sorted.
+  CD.Timeline.erase(RmBegin, CD.Timeline.end());
+  CD.rebuildYoungestByRegUnit();
+  CD.PendingEventsCache = calcPendingEvents(CD);
+
+  LLVM_DEBUG(if (EventTrackerPrintAll) {
+    dbgs().indent(2) << "Updated Timeline:\n";
+    printCounterData(dbgs(), CD, /*Indent=*/4);
+  });
+
+#ifdef EXPENSIVE_CHECKS
+  verify();
+#endif
+}
+
 void EventTracker::doCompaction() {
   for (CounterData &CD : Counters) {
     if (!CD.isTracked())
@@ -552,7 +585,8 @@ LLVM_DUMP_METHOD void EventTracker::dump() const {
 
 bool EventTracker::isCapped(const CounterData &CD) const {
   assert(CD.isTracked());
-  if (!CD.IC->hasLimit())
+  // A limit of 0 happens with an unknown CPU, handle that gracefully.
+  if (!CD.IC->hasLimit() || !CD.IC->getLimit())
     return false;
   assert(CD.Count < CD.IC->getLimit() && "Counter already overflowed!");
   return (CD.Count + 1) >= CD.IC->getLimit();

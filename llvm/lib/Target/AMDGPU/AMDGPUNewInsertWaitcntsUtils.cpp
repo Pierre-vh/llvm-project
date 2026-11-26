@@ -416,7 +416,8 @@ bool recordNeedsIdentity(const GCNSubtarget &ST, const MachineInstr &MI,
   return TII.isNonAsyncLdsDmaWrite(MI) || TII.isSMRD(MI) ||
          (!ST.hasFlatLgkmVMemCountInOrder() &&
           TII.mayAccessVMEMAndLDSThroughFlat(MI, IsTgSplit)) ||
-         mayUsePointSampleAccel(ST, MI);
+         mayUsePointSampleAccel(ST, MI) ||
+         SIInstrInfo::isSBarrierSCCWrite(MI.getOpcode());
 }
 
 bool isInOrderVGPRWrite(const GCNSubtarget &ST, const MachineInstr &MI,

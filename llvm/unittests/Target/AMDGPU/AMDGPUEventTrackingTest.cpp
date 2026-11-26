@@ -1339,6 +1339,185 @@ body:             |
     EXPECT_EQ(R.getWaitValue(), 1u);
 }
 
+/// drainIf removes records from the middle of the timeline. The remaining
+/// records keep their wait values, the count is unchanged, and the pending
+/// events and the register unit cache are rebuilt.
+TEST_F(AMDGPUGFX12EventTrackingTest, DrainIf) {
+  ASSERT_TRUE(parseMIR(ThreeLoadsMIR));
+  MachineFunction &MF = getMF("ThreeLoads");
+  MachineBasicBlock &BB0 = *MF.getBlockNumbered(0);
+  auto It = BB0.begin();
+  MachineInstr &L0 = *It++;
+  MachineInstr &L1 = *It++;
+  MachineInstr &L2 = *It++;
+
+  EventTracker &ET = enterBlock(BB0);
+  constexpr InstCounterType T = AMDGPU::LOAD_CNT;
+  const SingleHWEvent Read = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
+  const SingleHWEvent Inv = SingleHWEvent::encode(HWEvents::VMEM_INV_ACCESS);
+  const MCRegUnit L0Units[] = {RU(1), RU(2)};
+  const MCRegUnit L1Units[] = {RU(2), RU(3)};
+  const MCRegUnit L2Units[] = {RU(4)};
+  ET.record(LOAD_CNT, L0, /*IsUnique=*/false, Read, L0Units);
+  ET.record(LOAD_CNT, L1, /*IsUnique=*/false, Inv, L1Units);
+  ET.record(LOAD_CNT, L2, /*IsUnique=*/false, Read, L2Units);
+  ASSERT_EQ(ET.getPendingEvents(T),
+            HWEvents::VMEM_READ_ACCESS | HWEvents::VMEM_INV_ACCESS);
+  ASSERT_EQ(ET.getWaitValueForYoungest(T, RU(2)), 1u);
+
+  // Remove L1, in the middle of the timeline.
+  ET.drainIf(T, [&](const EventTrackerRecord &R) { return R.getMI() == &L1; });
+#if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
+  ET.verify();
+#endif
+
+  auto LoadCnt = TrackerRecordsChecker(ET, T);
+  EXPECT_EQ(LoadCnt.getCount(), 3u);
+  EXPECT_TRUE(LoadCnt.hasRecords({
+      {AMDGPU::GLOBAL_LOAD_DWORD, 2},
+      {AMDGPU::GLOBAL_LOAD_DWORD, 0},
+  }));
+  EXPECT_EQ(LoadCnt.front().MI, &L0);
+  EXPECT_EQ(LoadCnt.back().MI, &L2);
+
+  // Pending events no longer include L1's kind.
+  EXPECT_EQ(ET.getPendingEvents(T), HWEvents::VMEM_READ_ACCESS);
+
+  // The register unit cache no longer finds L1: unit 2 falls back to L0, and
+  // unit 3 is gone.
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1)), 2u);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(2)), 2u);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(3)), std::nullopt);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(4)), 0u);
+  EXPECT_EQ(rangeSize(ET.getTimeline(T, RU(3))), 0u);
+  EXPECT_EQ(rangeSize(ET.getTimeline(T, RU(2))), 1u);
+
+  // New records still age the remaining ones from the unchanged clock.
+  ET.record(LOAD_CNT, L1, /*IsUnique=*/false, Read, L1Units);
+  EXPECT_TRUE(TrackerRecordsChecker(ET, T).hasRecords({
+      {AMDGPU::GLOBAL_LOAD_DWORD, 3},
+      {AMDGPU::GLOBAL_LOAD_DWORD, 1},
+      {AMDGPU::GLOBAL_LOAD_DWORD, 0},
+  }));
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(3)), 0u);
+
+  // Removing every record leaves the count alone.
+  ET.drainIf(T, [](const EventTrackerRecord &) { return true; });
+#if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
+  ET.verify();
+#endif
+  EXPECT_TRUE(TrackerRecordsChecker(ET, T).empty());
+  EXPECT_EQ(ET.count(T), 4u);
+  EXPECT_FALSE(ET.getPendingEvents(T).any());
+  for (unsigned N : {1, 2, 3, 4})
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(N)), std::nullopt);
+}
+
+/// On a diamond whose predecessors record different kinds, drainIf on one kind
+/// keeps the records of the other kind with their post-merge wait values.
+TEST_F(AMDGPUGFX12EventTrackingTest, DrainIfAfterMerge) {
+  StringRef MIR = R"(
+name:            DrainIfAfterMerge
+body:             |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $vgpr4_vgpr5, $vgpr6_vgpr7, $vgpr8_vgpr9, $vgpr10_vgpr11, $scc
+    $vgpr4 = GLOBAL_LOAD_DWORD $vgpr4_vgpr5, 0, 0, implicit $exec
+    S_CBRANCH_SCC1 %bb.2, implicit $scc
+    S_BRANCH %bb.1
+
+  bb.1:
+    successors: %bb.3
+    liveins: $vgpr6_vgpr7
+    $vgpr6 = GLOBAL_LOAD_DWORD $vgpr6_vgpr7, 0, 0, implicit $exec
+    S_BRANCH %bb.3
+
+  bb.2:
+    successors: %bb.3
+    liveins: $vgpr8_vgpr9, $vgpr10_vgpr11
+    $vgpr8 = GLOBAL_LOAD_DWORD $vgpr8_vgpr9, 0, 0, implicit $exec
+    $vgpr10 = GLOBAL_LOAD_DWORD $vgpr10_vgpr11, 0, 0, implicit $exec
+    S_BRANCH %bb.3
+
+  bb.3:
+    S_ENDPGM 0
+...
+)";
+  ASSERT_TRUE(parseMIR(MIR));
+  MachineFunction &MF = getMF("DrainIfAfterMerge");
+  MachineBasicBlock &BB0 = *MF.getBlockNumbered(0);
+  MachineBasicBlock &BB1 = *MF.getBlockNumbered(1);
+  MachineBasicBlock &BB2 = *MF.getBlockNumbered(2);
+  MachineBasicBlock &BB3 = *MF.getBlockNumbered(3);
+  MachineInstr &A = BB0.front();
+  MachineInstr &B = BB1.front();
+  MachineInstr &C = BB2.front();
+  MachineInstr &D = *std::next(BB2.begin());
+
+  constexpr InstCounterType T = AMDGPU::LOAD_CNT;
+  const SingleHWEvent Read = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
+  const SingleHWEvent Inv = SingleHWEvent::encode(HWEvents::VMEM_INV_ACCESS);
+  // bb.0 and bb.1 record reads, bb.2 records invalidates.
+  enterBlock(BB0).record(LOAD_CNT, A, /*IsUnique=*/false, Read,
+                         keepUnits(RU(1)));
+  enterBlock(BB1).record(LOAD_CNT, B, /*IsUnique=*/false, Read,
+                         keepUnits(RU(2)));
+  EventTracker &ET2 = enterBlock(BB2);
+  ET2.record(LOAD_CNT, C, /*IsUnique=*/false, Inv, keepUnits(RU(3)));
+  ET2.record(LOAD_CNT, D, /*IsUnique=*/false, Inv, keepUnits(RU(4)));
+
+  // bb.1: A = 1, B = 0. bb.2: A = 2, C = 1, D = 0.
+  // Merged: A = 1, C = 1, B = 0, D = 0, count = 3.
+  EventTracker &ET = enterBlock(BB3);
+  {
+    auto LoadCnt = TrackerRecordsChecker(ET, T);
+    ASSERT_EQ(LoadCnt.size(), 4u);
+    ASSERT_EQ(LoadCnt.getCount(), 3u);
+  }
+
+  ET.drainIf(T, [](const EventTrackerRecord &R) {
+    return HWEvents(R.getKind()) == HWEvents::VMEM_INV_ACCESS;
+  });
+#if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
+  ET.verify();
+#endif
+
+  auto LoadCnt = TrackerRecordsChecker(ET, T);
+  EXPECT_EQ(LoadCnt.getCount(), 3u);
+  EXPECT_TRUE(LoadCnt.hasRecords({
+      {AMDGPU::GLOBAL_LOAD_DWORD, 1, &BB0},
+      {AMDGPU::GLOBAL_LOAD_DWORD, 0, &BB1},
+  }));
+  EXPECT_EQ(ET.getPendingEvents(T), HWEvents::VMEM_READ_ACCESS);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1)), 1u);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(2)), 0u);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(3)), std::nullopt);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(4)), std::nullopt);
+}
+
+/// drainIf with a predicate that matches nothing leaves the tracker unchanged.
+TEST_F(AMDGPUGFX12EventTrackingTest, DrainIfNoMatch) {
+  ASSERT_TRUE(parseMIR(ThreeLoadsMIR));
+  MachineFunction &MF = getMF("ThreeLoads");
+  MachineBasicBlock &BB0 = *MF.getBlockNumbered(0);
+
+  EventTracker &ET = visitAll(BB0);
+  const EventTracker Before = ET;
+  ASSERT_FALSE(TrackerRecordsChecker(ET, AMDGPU::LOAD_CNT).empty());
+
+  for (const AMDGPUInstCounter &IC : Counters)
+    ET.drainIf(IC.getType(), [](const EventTrackerRecord &) { return false; });
+#if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
+  ET.verify();
+#endif
+  EXPECT_TRUE(ET == Before);
+  for (const AMDGPUInstCounter &IC : Counters) {
+    EXPECT_TRUE(ET.isTimelineIdentical(IC.getType(), Before));
+    EXPECT_EQ(ET.getPendingEvents(IC.getType()),
+              Before.getPendingEvents(IC.getType()));
+  }
+}
+
 /// Entering a block with a single predecessor (fast path) gives the same state
 /// as the general merge of identical predecessors.
 TEST_F(AMDGPUGFX12EventTrackingTest, SinglePredecessorJoin) {

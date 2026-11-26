@@ -220,6 +220,8 @@ struct DependencyQuery {
 ///    LOAD_CNT and DS_CNT to 0 while pending.
 ///  - Instructions that may use point sample acceleration: whether a VGPR
 ///    write is in order depends on it (see \ref isInOrderVGPRWrite).
+///  - Barrier signals that write SCC: an S_BARRIER_WAIT removes the ones on
+///    its barrier, which is identified by the MachineInstr.
 bool recordNeedsIdentity(const GCNSubtarget &ST, const MachineInstr &MI,
                          bool IsTgSplit);
 
