@@ -527,7 +527,7 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsRequiredBy(const State &S,
   // any other wait (SIW:2567), and also drops a return's INV-only LOAD wait
   // (SIW:2340), even at -O0.
   Waitcnt Empty = removeNoOpWaits(S, getAlwaysRequiredWaitsBefore(MI));
-  if (MI.isReturn() && !MI.isCall())
+  if (isFunctionReturn(MI))
     Empty = removeVmemInvOnlyWait(S, Empty);
   W = W.combined(Empty);
 
@@ -569,8 +569,12 @@ Waitcnt AMDGPUNewInsertWaitcnts::getAlwaysRequiredWaitsBefore(
     const MachineInstr &MI) const {
   // Port of the forced waits in generateWaitcntInstBefore (SIW:2318-2366,
   // 2553-2556). Returns a 0 for every counter that must be drained before MI.
-  Waitcnt W;
+  // Everything but stores must be resolved at return: the caller assumes so
+  // after the call (see recordEvents).
+  if (isFunctionReturn(MI))
+    return getAllZeroWaitcnt();
 
+  Waitcnt W;
   switch (MI.getOpcode()) {
   case AMDGPU::BUFFER_WBINVL1:
   case AMDGPU::BUFFER_WBINVL1_SC:
@@ -580,14 +584,6 @@ Waitcnt AMDGPUNewInsertWaitcnts::getAlwaysRequiredWaitsBefore(
     // FIXME (from the old pass): should already be handled by the memory
     // legalizer.
     W.set(LOAD_CNT, 0);
-    break;
-  case AMDGPU::SI_RETURN_TO_EPILOG:
-  case AMDGPU::SI_RETURN:
-  case AMDGPU::SI_WHOLE_WAVE_FUNC_RETURN:
-  case AMDGPU::S_SETPC_B64_return:
-    // Everything but stores must be resolved at return: the caller assumes so
-    // after the call (see recordEvents).
-    W = getAllZeroWaitcnt();
     break;
   case AMDGPU::S_SENDMSG:
   case AMDGPU::S_SENDMSGHALT:
@@ -829,6 +825,7 @@ void AMDGPUNewInsertWaitcnts::recordEvents(State &S, MachineInstr &MI) {
   const HWEvents Events = getEventsFor(MI, ST, IsExpertMode, IsTgSplit);
   [[maybe_unused]] HWEvents RecordedEvents;
   for (const AMDGPUInstCounter &IC : InstCounters) {
+    // FIXME: Can the condition below ever be false?
     const HWEvents CounterEvents = Events & IC.getEvents();
     if (!CounterEvents.any())
       continue;
@@ -839,16 +836,35 @@ void AMDGPUNewInsertWaitcnts::recordEvents(State &S, MachineInstr &MI) {
     RecordedEvents |= CounterEvents;
 
     const InstCounterType T = IC.getType();
-    /// Set IsUnique for records where we may need to scan the timeline.
-    bool IsUnique = TII.isNonAsyncLdsDmaWrite(MI) || TII.isSMRD(MI);
+    // The hardware inserts an implicit xcnt wait between interleaved SMEM and
+    // VMEM groups, so address translations of both are never outstanding at
+    // the same time (SIW:966-977).
+    if (T == X_CNT && (S.ET.getPendingEvents(X_CNT) - CounterEvents).any())
+      S.ET.drain(X_CNT, 0);
+
+    const bool IsUnique = recordNeedsIdentity(ST, MI, IsTgSplit);
+    // V_WMMA_SCALE instructions use the VOP3PX2 encoding, which the hardware
+    // treats as two VOP3P instructions: VA_VDST is incremented twice
+    // (SIW:874-883).
+    unsigned Increment = 1;
+    if ((T == VA_VDST_RD || T == VA_VDST_WR) &&
+        AMDGPU::getHasMatrixScale(MI.getOpcode()) &&
+        ST.hasVOP3PX2IncrementsVaVdstTwice())
+      Increment = 2;
     S.ET.record(T, MI, IsUnique, SingleHWEvent::encode(CounterEvents),
-                TrackedRegUnits.getRegUnits(MI, T));
+                TrackedRegUnits.getRegUnits(MI, T), Increment);
   }
   assert(RecordedEvents == Events && "event has no counter");
 
   // For in-order counters, drain any records above the cap.
   for (const AMDGPUInstCounter &IC : InstCounters) {
     InstCounterType T = IC.getType();
+    // TODO: Check whether this is also safe for X_CNT, i.e. whether the
+    // hardware can never have more than (limit - 1) address translations
+    // outstanding. The old pass waits for such records (e.g. S_WAIT_XCNT 62
+    // after 65 VMEM stores in wait-xcnt.mir).
+    if (T == X_CNT)
+      continue;
     if (!isOutOfOrder(S, T))
       S.ET.drainCappedRecords(T);
   }
@@ -1179,8 +1195,16 @@ bool AMDGPUNewInsertWaitcnts::apply(const Solution &Sol) {
       Rewrite(MBB, MBB.instr_end(), *BS->AtEnd, BS->NopAfterAtEnd);
   }
 
+  // Same order as the old pass (SIW:3640-3748): the cache flushes and the
+  // scheduling mode changes before a return land between its waits and itself,
+  // in that order. The entry prologue goes before everything, the scheduling
+  // mode change at the entry included.
   Modified |= insertScalarStoreCacheFlushes(MF, ST, TII);
+  if (IsExpertMode)
+    Modified |= insertExpertSchedulingModeChanges(MF, TII, Sol);
   Modified |= insertVGPRDeallocs(Sol);
+  if (MFI.isEntryFunction())
+    Modified |= insertEntryFunctionPrologue(MF, ST, TII);
 
   return Modified;
 }

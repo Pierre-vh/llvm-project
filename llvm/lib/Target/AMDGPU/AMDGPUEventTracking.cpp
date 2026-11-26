@@ -201,19 +201,27 @@ void EventTracker::enterBlock(ArrayRef<const EventTracker *> Preds) {
 }
 
 void EventTracker::record(InstCounterType T, MachineInstr &MI, bool IsUnique,
-                          SingleHWEvent Kind, ArrayRef<MCRegUnit> RegUnits) {
+                          SingleHWEvent Kind, ArrayRef<MCRegUnit> RegUnits,
+                          unsigned Increment) {
   CounterData &CD = Counters[T];
   assert(CD.isTracked() && "recording on an untracked counter");
   assert(CD.IC->getEvents().contains(Kind) && "event is not on this counter");
+  assert(Increment > 0 && "an event must increment the counter");
   LLVM_DEBUG(dbgs() << "[EventTracker] Recording " << Kind << " on "
-                    << CD.IC->getName() << ": " << MI);
+                    << CD.IC->getName();
+             if (Increment != 1) dbgs() << " (x" << Increment << ')';
+             dbgs() << ": " << MI);
 
-  if (!isCapped(CD))
-    ++CD.Count;
+  if (!isCapped(CD)) {
+    CD.Count += Increment;
+    if (CD.IC->hasLimit())
+      CD.Count = std::min(CD.Count, CD.IC->getLimit() - 1);
+  }
 
-  // Ticking the clock ages every pre-existing record by one.
-  assert(CD.Clock != std::numeric_limits<uint32_t>::max() && "Clock overflow");
-  ++CD.Clock;
+  // Ticking the clock ages every pre-existing record by Increment.
+  assert(CD.Clock <= std::numeric_limits<uint32_t>::max() - Increment &&
+         "Clock overflow");
+  CD.Clock += Increment;
 
   // NOTE: Unlike recordIncomings, we do not merge with a previous record of
   // the same MachineInstr. Having two such records is fine: one is carried
@@ -286,7 +294,10 @@ void EventTracker::drain(InstCounterType T, unsigned N) {
 
 void EventTracker::doCompaction() {
   for (CounterData &CD : Counters) {
-    // After compaction, we only want too keep:
+    if (!CD.isTracked())
+      continue;
+
+    // After compaction, we only want to keep:
     //  - Records that have at least one unique (RU, Kind) pair for the whole
     //   timeline. Records with no RUs are checked separately, we also keep
     //   the most recent one of each HWEvent.
@@ -314,11 +325,18 @@ void EventTracker::doCompaction() {
       return MayDelete && !R.IsUnique;
     };
     auto It = remove_if(reverse(CD.Timeline), RemovePred);
-    LLVM_DEBUG(dbgs() << "[EventTracker] Compaction deleted "
-                      << std::distance(CD.Timeline.begin(), It.base())
-                      << " entries\n");
+    LLVM_DEBUG({
+      auto NumDeleted = std::distance(CD.Timeline.begin(), It.base());
+      if (NumDeleted)
+        dbgs() << "[EventTracker] Compaction deleted " << NumDeleted
+               << " entries of " << CD.IC->getName() << '\n';
+    });
     CD.Timeline.erase(CD.Timeline.begin(), It.base());
   }
+
+#ifdef EXPENSIVE_CHECKS
+  verify();
+#endif
 }
 
 void EventTracker::markIndeterminate(InstCounterType T) {

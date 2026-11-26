@@ -27,9 +27,9 @@
 ///     that are guaranteed to have completed after a wait.
 ///
 /// Wait values are not stored directly. Each counter has a monotonic clock
-/// that ticks once per recorded event, and each record stores the clock value
-/// at which it was recorded (its stamp). The wait value of a record is
-/// `Clock - Stamp`, which makes \ref EventTracker::record O(1).
+/// that advances by the increment of each recorded event, and each record
+/// stores the clock value at which it was recorded (its stamp). The wait value
+/// of a record is `Clock - Stamp`, which makes \ref EventTracker::record O(1).
 ///
 /// This is a low-level API. It can be used directly for trivial waitcnt
 /// calculation (e.g. wait on a specific MI), but the typical usage is for
@@ -68,8 +68,8 @@
 ///       - Holds the InstCounterInfo
 ///     - Add query to get wait for last (RU, Kind) (or fold into current query)
 ///     - Make timeline iteration only look at unique insts
-///      (+ rename unique to something like "preserves identity", maybe part of a
-///         "policy" thing).
+///       (+ rename unique to something like "preserves identity", maybe part
+///       of a "policy" thing).
 ///     - Add timeline iterator to iterate most recent records that touch
 ///       a RU and/or a Kind; allows looking at divergent code.
 /// Other thoughts
@@ -138,7 +138,8 @@ struct CounterData {
   /// Timeline alone and is thus a separate tracking domain.
   uint32_t Count = 0;
 
-  /// Monotonic clock, incremented once per recorded event.
+  /// Monotonic clock, incremented by the increment of each recorded event
+  /// (see \ref EventTracker::record).
   /// Unlike \ref Count, it is not clamped by drains or
   /// widened, so the wait values of records can be derived from it.
   uint32_t Clock = 0;
@@ -278,8 +279,15 @@ public:
   void enterBlock(ArrayRef<const EventTracker *> Preds);
 
   /// FIXME: Rewrite docs
+  ///
+  /// \param Increment How many times the event increments the counter (e.g.
+  /// an instruction the hardware issues as several). Every pre-existing record
+  /// of \p T ages by \p Increment, and \ref count of \p T grows by
+  /// \p Increment, capped at the limit of \p T minus 1. The new record's wait
+  /// value is 0.
   void record(InstCounterType T, MachineInstr &MI, bool IsUnique,
-              SingleHWEvent Kind, ArrayRef<MCRegUnit> RegUnits = {});
+              SingleHWEvent Kind, ArrayRef<MCRegUnit> RegUnits = {},
+              unsigned Increment = 1);
 
   /// Set the \ref count of \p T to its limit ( \ref isCapped returns true).
   /// The timeline is unaffected. If the counter isn't tracked or has no limit,

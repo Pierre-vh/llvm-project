@@ -200,6 +200,23 @@ struct DependencyQuery {
   }
 };
 
+/// \returns true if the records of \p MI must be kept by
+/// \ref EventTracker::doCompaction (the IsUnique flag of
+/// \ref EventTracker::record), even when younger records with the same
+/// register units and kind shadow them.
+///
+/// Compaction assumes that records are only queried by (register unit, kind).
+/// Every query that inspects the MachineInstr of a record must therefore be
+/// covered here:
+///  - LDS DMA writes and SMEM loads: memory dependencies (alias checks).
+///  - FLAT accesses that may hit both VMEM and LDS, on targets without
+///    \ref GCNSubtarget::hasFlatLgkmVMemCountInOrder: they force waits on
+///    LOAD_CNT and DS_CNT to 0 while pending.
+///  - Instructions that may use point sample acceleration: whether a VGPR
+///    write is in order depends on it (see \ref isInOrderVGPRWrite).
+bool recordNeedsIdentity(const GCNSubtarget &ST, const MachineInstr &MI,
+                         bool IsTgSplit);
+
 /// \returns true if the pending VGPR write of \p P lands in order with the
 /// VGPR write of \p MI, so that \p MI needs no WAW wait for it. If \p P does
 /// not only update VM_CNT (i.e. FLAT), its write is assumed to be in order,
@@ -370,6 +387,37 @@ public:
 private:
   DenseMap<const MachineBasicBlock *, BasicBlockSolution> Solutions;
 };
+
+/// \returns true if \p MI returns from the function, i.e. everything but the
+/// stores must be resolved before it (SIW:2331-2334).
+bool isFunctionReturn(const MachineInstr &MI);
+
+/// Emits the scheduling mode changes of expert scheduling mode (SIW:3661-3680):
+/// SCHED_MODE is set to 2 (expert) at the entry of \p MF, after the leading
+/// meta instructions, and to 0 around every call and before every return (see
+/// \ref isFunctionReturn), so that calls between functions with different
+/// expert scheduling settings are possible.
+///
+/// This runs after the waits of \p Sol are emitted, so that the changes before
+/// a call or return land between its waits and itself, and the change at the
+/// entry lands before the entry waits. Only the blocks of \p Sol are visited:
+/// unreachable blocks are left alone, like in the old pass.
+/// \returns true if the MIR was modified.
+bool insertExpertSchedulingModeChanges(MachineFunction &MF,
+                                       const SIInstrInfo &TII,
+                                       const Solution &Sol);
+
+/// Emits the required prologue of the entry function \p MF, at the very start
+/// of its entry block, in this order (SIW:3715-3748):
+///  - With XNACK and X_CNT: set REPLAY_MODE (MODE[25]) to 1, enabling
+///    multi-group XNACK replay. The X_CNT waits assume this mode.
+///  - If \ref GCNSubtarget::hasRequiresInitialUnclausedVmem: the
+///    `S_MOV_B64 s[64:65], 0` / `V_NOP` / `GLOBAL_PREFETCH_B8` sequence that
+///    hardware entry points must begin with.
+/// \p MF must be an entry function.
+/// \returns true if the MIR was modified.
+bool insertEntryFunctionPrologue(MachineFunction &MF, const GCNSubtarget &ST,
+                                 const SIInstrInfo &TII);
 
 /// Utility to visit a MachineFunction in reverse post order, with some extras.
 class WaitcntRPOInfo {

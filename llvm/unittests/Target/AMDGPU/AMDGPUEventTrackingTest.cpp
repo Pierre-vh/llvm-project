@@ -773,6 +773,83 @@ body:             |
   EXPECT_TRUE(ET.isCapped(AMDGPU::LOAD_CNT));
 }
 
+/// Check that an event with an increment of 2 (V_WMMA_SCALE on VA_VDST) ages
+/// the older records by 2 and raises the count by 2, while the new record's
+/// wait value is 0. The count still stops at its limit minus 1.
+TEST_F(AMDGPUGFX12EventTrackingTest, RecordIncrement) {
+  StringRef MIR = R"(
+name:            RecordIncrement
+body:             |
+  bb.0:
+    liveins: $vgpr4_vgpr5
+
+    $vgpr4 = GLOBAL_LOAD_DWORD $vgpr4_vgpr5, 0, 0, implicit $exec
+    S_ENDPGM 0
+...
+)";
+  ASSERT_TRUE(parseMIR(MIR));
+  MachineFunction &MF = getMF("RecordIncrement");
+  MachineBasicBlock &BB0 = *MF.getBlockNumbered(0);
+  MachineInstr &Load = BB0.front();
+  ASSERT_EQ(Load.getOpcode(), AMDGPU::GLOBAL_LOAD_DWORD);
+
+  EventTracker &ET = enterBlock(BB0);
+  const AMDGPUInstCounter &LoadIC = getCounter(AMDGPU::LOAD_CNT, Counters);
+  ASSERT_TRUE(LoadIC.hasLimit());
+  const unsigned Limit = LoadIC.getLimit();
+  ASSERT_GT(Limit, 4u);
+  const SingleHWEvent Ev = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
+
+  ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev);
+  ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev, /*RegUnits=*/{},
+            /*Increment=*/2);
+  {
+    auto LoadCnt = TrackerRecordsChecker(ET, AMDGPU::LOAD_CNT);
+    EXPECT_EQ(LoadCnt.getCount(), 3u);
+    EXPECT_TRUE(LoadCnt.hasRecords({
+        {AMDGPU::GLOBAL_LOAD_DWORD, 2},
+        {AMDGPU::GLOBAL_LOAD_DWORD, 0},
+    }));
+  }
+
+  // A regular event after it ages every record by 1.
+  ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev);
+  {
+    auto LoadCnt = TrackerRecordsChecker(ET, AMDGPU::LOAD_CNT);
+    EXPECT_EQ(LoadCnt.getCount(), 4u);
+    EXPECT_TRUE(LoadCnt.hasRecords({
+        {AMDGPU::GLOBAL_LOAD_DWORD, 3},
+        {AMDGPU::GLOBAL_LOAD_DWORD, 1},
+        {AMDGPU::GLOBAL_LOAD_DWORD, 0},
+    }));
+  }
+
+  // Fill the counter up to 1 below the cap, then go over it with an increment
+  // of 2: the count is clamped to the cap.
+  while (ET.count(AMDGPU::LOAD_CNT) < Limit - 2)
+    ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev);
+  EXPECT_FALSE(ET.isCapped(AMDGPU::LOAD_CNT));
+  ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev, /*RegUnits=*/{},
+            /*Increment=*/2);
+  EXPECT_EQ(ET.count(AMDGPU::LOAD_CNT), Limit - 1);
+  EXPECT_TRUE(ET.isCapped(AMDGPU::LOAD_CNT));
+
+  // Once capped, the count no longer moves, but older records still age by 2.
+  const unsigned OldestWait =
+      TrackerRecordsChecker(ET, AMDGPU::LOAD_CNT).front().WaitValue;
+  ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev, /*RegUnits=*/{},
+            /*Increment=*/2);
+  {
+    auto LoadCnt = TrackerRecordsChecker(ET, AMDGPU::LOAD_CNT);
+    EXPECT_EQ(LoadCnt.getCount(), Limit - 1);
+    EXPECT_EQ(LoadCnt.front().WaitValue, OldestWait + 2);
+    EXPECT_EQ(LoadCnt.back().WaitValue, 0u);
+  }
+#if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
+  ET.verify();
+#endif
+}
+
 /// Check that drainCappedRecords only acts on capped counters, removes exactly
 /// the records whose wait value is at or above the cap (Limit - 1), and leaves
 /// the count and the younger records untouched.

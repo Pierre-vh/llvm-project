@@ -212,14 +212,25 @@ getEXPCntLockedOperands(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
   AddVectorUses();
 }
 
+/// \returns true if registers read by a pending address translation (X_CNT)
+/// must not be overwritten: XNACK replay may re-read them (SIW:2534-2535).
+static bool hasXCntRegDependencies(const GCNSubtarget &ST) {
+  return ST.hasWaitXcnt() && ST.isXNACKEnabled();
+}
+
 /// Collects in \p Ops the operands of \p MI whose registers depend on the
 /// completion of \p MI on counter \p T, i.e. the registers a later
 /// instruction must wait on \p T for before accessing them:
 ///  - EXP_CNT: see \ref getEXPCntLockedOperands.
 ///  - LOAD_CNT, SAMPLE_CNT, BVH_CNT: the explicit vector register defs.
+///  - X_CNT: all uses, implicit included: the address translation reads them.
+///    None if \ref hasXCntRegDependencies is false.
+///  - VA_VDST_RD, VM_VSRC: the vector register uses, implicit included.
+///  - VA_VDST_WR: the vector register defs, implicit included.
 ///  - Other counters: all explicit defs.
-/// Implicit operands are excluded because on memory instructions they only
-/// model super-register liveness.
+/// For the other counters, implicit operands are excluded because on memory
+/// instructions they only model super-register liveness. X_CNT and the expert
+/// counters include them, like the old pass (SIW:972-1000).
 static void
 getOperandsTrackedByCounter(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
                             const MachineRegisterInfo &MRI,
@@ -235,6 +246,26 @@ getOperandsTrackedByCounter(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
     if (const MachineOperand *SCCDef =
             MI.findRegisterDefOperand(AMDGPU::SCC, /*TRI=*/nullptr))
       Ops.push_back(SCCDef);
+    return;
+  }
+
+  if (T == X_CNT) {
+    // Without XNACK replay, nothing depends on the registers of a pending
+    // address translation (see getOperandCheck).
+    if (!hasXCntRegDependencies(TII.getSubtarget()))
+      return;
+    for (const MachineOperand &Use : MI.all_uses())
+      Ops.push_back(&Use);
+    return;
+  }
+
+  if (T == VA_VDST_RD || T == VA_VDST_WR || T == VM_VSRC) {
+    const bool Defs = T == VA_VDST_WR;
+    for (const MachineOperand &Op : MI.operands()) {
+      if (Op.isReg() && Op.isDef() == Defs &&
+          TRI.isVectorRegister(MRI, Op.getReg()))
+        Ops.push_back(&Op);
+    }
     return;
   }
 
@@ -355,6 +386,25 @@ static MCRegister getOther16BitHalf(const SIRegisterInfo &TRI, MCRegister Reg) {
                        isHi16Reg(Reg, TRI) ? AMDGPU::lo16 : AMDGPU::hi16);
 }
 
+bool recordNeedsIdentity(const GCNSubtarget &ST, const MachineInstr &MI,
+                         bool IsTgSplit) {
+  // FIXME:
+  // On targets where !hasFlatLgkmVMemCountInOrder, we must keep the
+  // FLAT instructions that can access both LDS and GLOBAL because
+  // they can force us to emit a vmcnt(0) wait.
+  // This is not ideal, all we really need to know is whether one
+  // is pending or not - we don't need full identity.
+  // Can we update the HWEvents set to remove this need ? Same for PointSampleAccel.
+  // Another option is to make the tracker a bit more generic; allow us to set
+  // additional, opaque flags on top of the HWEvent kind? Then we can mark
+  // instructions with interesting properties and leverage that instead.
+  const SIInstrInfo &TII = *ST.getInstrInfo();
+  return TII.isNonAsyncLdsDmaWrite(MI) || TII.isSMRD(MI) ||
+         (!ST.hasFlatLgkmVMemCountInOrder() &&
+          TII.mayAccessVMEMAndLDSThroughFlat(MI, IsTgSplit)) ||
+         mayUsePointSampleAccel(ST, MI);
+}
+
 bool isInOrderVGPRWrite(const GCNSubtarget &ST, const MachineInstr &MI,
                         const MachineInstr &P) {
   assert(updatesVMCntOnly(MI) && ST.hasVmemWriteVgprInOrder());
@@ -408,15 +458,32 @@ static OperandCheck getOperandCheck(const MachineInstr &MI,
   if (Op.isTied() && Op.isUse() && TII.doesNotReadTiedSource(MI))
     return OperandCheck::None;
 
-  // TODO(gfx12+): X_CNT on defs, VA_VDST_*, VM_VSRC (SIW:2490-2496, 2534).
   const Register Reg = Op.getReg();
-  if (TRI.isVectorRegister(MRI, Reg)) {
-    // Implicit VGPR operands of memory instructions only model
-    // super-register liveness.
-    if (Op.isImplicit() && MI.mayLoadOrStore())
-      return OperandCheck::None;
+  const bool IsVector = TRI.isVectorRegister(MRI, Reg);
 
+  // Implicit VGPR operands of memory instructions only model super-register
+  // liveness. Like the old pass, this applies to every counter, X_CNT
+  // included (SIW:2489-2490).
+  if (IsVector && Op.isImplicit() && MI.mayLoadOrStore())
+    return OperandCheck::None;
+
+  // WAR on the registers read by a pending address translation, for any
+  // register class (SIW:2534-2535). The translation only needs to complete
+  // before its registers are overwritten when XNACK replay may re-read them.
+  if (IC.getType() == X_CNT) {
+    return Op.isDef() && hasXCntRegDependencies(ST) ? OperandCheck::Always
+                                                    : OperandCheck::None;
+  }
+
+  if (IsVector) {
     switch (IC.getType()) {
+    case VA_VDST_WR:
+      // RAW and WAW on a pending VALU write (SIW:2492-2493).
+      return OperandCheck::Always;
+    case VA_VDST_RD:
+    case VM_VSRC:
+      // WAR on a pending VALU or VMEM read (SIW:2494-2499).
+      return Op.isDef() ? OperandCheck::Always : OperandCheck::None;
     case LOAD_CNT:
     case SAMPLE_CNT:
     case BVH_CNT:
@@ -733,6 +800,110 @@ bool insertScalarStoreCacheFlushes(MachineFunction &MF, const GCNSubtarget &ST,
       }
     }
   }
+  return Modified;
+}
+
+bool isFunctionReturn(const MachineInstr &MI) {
+  switch (MI.getOpcode()) {
+  case AMDGPU::SI_RETURN_TO_EPILOG:
+  case AMDGPU::SI_RETURN:
+  case AMDGPU::SI_WHOLE_WAVE_FUNC_RETURN:
+  case AMDGPU::S_SETPC_B64_return:
+    return true;
+  default:
+    return false;
+  }
+}
+
+/// Inserts `S_SETREG_IMM32_B32 SCHED_MODE` before \p I, setting the scheduling
+/// mode to expert (2) if \p ExpertMode, else to the default (0).
+static void setSchedulingMode(MachineBasicBlock &MBB,
+                              MachineBasicBlock::instr_iterator I,
+                              bool ExpertMode, const SIInstrInfo &TII) {
+  const uint64_t EncodedReg = Hwreg::HwregEncoding::encode(
+      Hwreg::ID_SCHED_MODE, Hwreg::HwregOffset::Default, 2);
+  BuildMI(MBB, I, DebugLoc(), TII.get(AMDGPU::S_SETREG_IMM32_B32))
+      .addImm(ExpertMode ? 2 : 0)
+      .addImm(EncodedReg);
+}
+
+bool insertExpertSchedulingModeChanges(MachineFunction &MF,
+                                       const SIInstrInfo &TII,
+                                       const Solution &Sol) {
+  // Collect first: the insertions after calls would otherwise be visited.
+  SmallVector<MachineInstr *, 8> Calls;
+  SmallVector<MachineInstr *, 4> Returns;
+  for (MachineBasicBlock &MBB : MF) {
+    if (!Sol.lookup(MBB))
+      continue;
+    for (MachineInstr &MI : MBB.instrs()) {
+      // Same order of checks as the old pass: calls first (SIW:2393-2397).
+      if (MI.isCall())
+        Calls.push_back(&MI);
+      else if (isFunctionReturn(MI))
+        Returns.push_back(&MI);
+    }
+  }
+
+  MachineBasicBlock &EntryBB = MF.front();
+  MachineBasicBlock::instr_iterator I = EntryBB.instr_begin();
+  while (I != EntryBB.instr_end() && I->isMetaInstruction())
+    ++I;
+  setSchedulingMode(EntryBB, I, /*ExpertMode=*/true, TII);
+
+  for (MachineInstr *MI : Calls) {
+    MachineBasicBlock &MBB = *MI->getParent();
+    setSchedulingMode(MBB, MI->getIterator(), /*ExpertMode=*/false, TII);
+    setSchedulingMode(MBB, std::next(MI->getIterator()), /*ExpertMode=*/true,
+                      TII);
+  }
+
+  for (MachineInstr *MI : Returns)
+    setSchedulingMode(*MI->getParent(), MI->getIterator(),
+                      /*ExpertMode=*/false, TII);
+
+  return true;
+}
+
+bool insertEntryFunctionPrologue(MachineFunction &MF, const GCNSubtarget &ST,
+                                 const SIInstrInfo &TII) {
+  assert(MF.getInfo<SIMachineFunctionInfo>()->isEntryFunction());
+  bool Modified = false;
+  MachineBasicBlock &EntryBB = MF.front();
+  // Everything is inserted before the original first instruction, so the
+  // insertions keep their order.
+  MachineBasicBlock::instr_iterator InsertPt = EntryBB.instr_begin();
+
+  if (ST.hasWaitXcnt() && ST.isXNACKEnabled()) {
+    // Set REPLAY_MODE (bit 25) in MODE register to enable multi-group XNACK
+    // replay. This aligns hardware behavior with the X_CNT wait insertion,
+    // which assumes multi-group mode.
+    const uint64_t RegEncoding =
+        Hwreg::HwregEncoding::encode(Hwreg::ID_MODE, 25, 1);
+    BuildMI(EntryBB, InsertPt, DebugLoc(), TII.get(AMDGPU::S_SETREG_IMM32_B32))
+        .addImm(1)
+        .addImm(RegEncoding);
+    Modified = true;
+  }
+
+  if (ST.hasRequiresInitialUnclausedVmem()) {
+    // Hardware entry points must begin with a specific sequence:
+    //   S_MOV_B64 S[64:65], 0
+    //   V_NOP
+    //   GLOBAL_PREFETCH_B8 V0, S[64:65] SCOPE:SCOPE_SE TH:TH_LOAD_RT
+    BuildMI(EntryBB, InsertPt, DebugLoc(), TII.get(AMDGPU::S_MOV_B64),
+            AMDGPU::SGPR64_SGPR65)
+        .addImm(0);
+    BuildMI(EntryBB, InsertPt, DebugLoc(), TII.get(AMDGPU::V_NOP_e32));
+    BuildMI(EntryBB, InsertPt, DebugLoc(),
+            TII.get(AMDGPU::GLOBAL_PREFETCH_B8_SADDR))
+        .addReg(AMDGPU::SGPR64_SGPR65)
+        .addReg(AMDGPU::VGPR0, RegState::Undef)
+        .addImm(0)
+        .addImm(CPol::SCOPE_SE | CPol::TH_RT);
+    Modified = true;
+  }
+
   return Modified;
 }
 
