@@ -40,7 +40,11 @@ namespace AMDGPU {
 // Instruction Helpers
 //===----------------------------------------------------------------------===//
 
-bool isWaitInstr(MachineInstr &MI);
+/// \returns true if \p MI is a wait instruction this pass reasons about and
+/// may rewrite. S_WAITCNT_DEPCTR only qualifies if \p IsExpertMode: outside of
+/// expert scheduling mode, its VA_VDST and VM_VSRC fields are not tracked by
+/// this pass and must be left alone.
+bool isWaitInstr(const MachineInstr &MI, bool IsExpertMode);
 
 // ASYNCMARK and WAIT_ASYNCMARK are meta instructions that emit no hardware
 // code but still need to be processed by this pass for async vmcnt tracking.
@@ -53,16 +57,18 @@ bool isNonWaitcntMetaInst(const MachineInstr &MI);
 /// depends on the pending LDS DMAs.
 /// WAIT_ASYNCMARK is decoded conservatively as a full drain of the counters
 /// that track asynchronous operations. Legacy S_WAITCNT on gfx12+ decodes to
-/// no wait.
+/// no wait. S_WAITCNT_DEPCTR decodes its VA_VDST field into both VA_VDST_RD and
+/// VA_VDST_WR, and its VM_VSRC field into VM_VSRC. Its other fields are
+/// ignored.
 Waitcnt decode(const MachineInstr &MI, const IsaVersion &IV);
 
 /// \returns the start of the preceding waits of \p It: the maximal sequence of
-/// wait instructions (isWaitInstr) and non-wait meta instructions
-/// (isNonWaitcntMetaInst) right before \p It, within \p MBB. \returns \p It
-/// if there are none.
+/// wait instructions (isWaitInstr with \p IsExpertMode) and non-wait meta
+/// instructions (isNonWaitcntMetaInst) right before \p It, within \p MBB.
+/// \returns \p It if there are none.
 MachineBasicBlock::instr_iterator
 getPrecedingWaitsBegin(MachineBasicBlock &MBB,
-                       MachineBasicBlock::instr_iterator It);
+                       MachineBasicBlock::instr_iterator It, bool IsExpertMode);
 
 /// \returns true if \p MI is S_ENDPGM or S_ENDPGM_SAVED.
 bool isEndPgm(const MachineInstr &MI);

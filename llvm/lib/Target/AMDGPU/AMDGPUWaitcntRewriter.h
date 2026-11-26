@@ -27,7 +27,11 @@ class WaitcntRewriter {
 public:
   /// \param ST Subtarget
   /// \param Counters the counters available to the target
-  WaitcntRewriter(const GCNSubtarget &ST, ArrayRef<AMDGPUInstCounter> Counters);
+  /// \param IsExpertMode whether the function runs in expert scheduling mode.
+  /// If set, S_WAITCNT_DEPCTR is a wait instruction (see isWaitInstr), and its
+  /// VA_VDST and VM_VSRC fields are rewritten. Its other fields are preserved.
+  WaitcntRewriter(const GCNSubtarget &ST, ArrayRef<AMDGPUInstCounter> Counters,
+                  bool IsExpertMode);
 
   /// Rewrites the wait instructions that precede \p It in \p MBB so that they
   /// wait for exactly \p W. Existing wait instructions are reused (if any), and
@@ -70,6 +74,7 @@ private:
   const SIInstrInfo &TII;
   const IsaVersion IV;
   ArrayRef<AMDGPUInstCounter> Counters;
+  bool IsExpertMode;
 };
 
 } // namespace AMDGPU

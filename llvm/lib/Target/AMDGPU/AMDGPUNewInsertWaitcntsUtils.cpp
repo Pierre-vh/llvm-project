@@ -23,7 +23,7 @@
 namespace llvm {
 namespace AMDGPU {
 
-bool isWaitInstr(MachineInstr &MI) {
+bool isWaitInstr(const MachineInstr &MI, bool IsExpertMode) {
   unsigned Opcode = SIInstrInfo::getNonSoftWaitcntOpcode(MI.getOpcode());
   switch (Opcode) {
   case AMDGPU::S_WAITCNT:
@@ -32,6 +32,9 @@ bool isWaitInstr(MachineInstr &MI) {
   case AMDGPU::S_WAITCNT_lds_direct:
   case AMDGPU::WAIT_ASYNCMARK:
     return true;
+  case AMDGPU::S_WAITCNT_DEPCTR:
+    // SIW:3084
+    return IsExpertMode;
   case AMDGPU::S_WAITCNT_VSCNT:
     return MI.getOperand(0).isReg() &&
            MI.getOperand(0).getReg() == AMDGPU::SGPR_NULL;
@@ -73,6 +76,16 @@ Waitcnt decode(const MachineInstr &MI, const IsaVersion &IV) {
     return decodeLoadcntDscnt(IV, GetImm());
   case AMDGPU::S_WAIT_STORECNT_DSCNT:
     return decodeStorecntDscnt(IV, GetImm());
+  case AMDGPU::S_WAITCNT_DEPCTR: {
+    // SIW:1955-1963. VA_VDST_RD and VA_VDST_WR share one hardware field.
+    assert(IV.Major >= 12 && "S_WAITCNT_DEPCTR is only a wait on gfx12+");
+    const unsigned Enc = GetImm();
+    const unsigned VaVdst = DepCtr::decodeFieldVaVdst(Enc);
+    W.set(VA_VDST_RD, VaVdst);
+    W.set(VA_VDST_WR, VaVdst);
+    W.set(VM_VSRC, DepCtr::decodeFieldVmVsrc(Enc));
+    return W;
+  }
   case AMDGPU::WAIT_ASYNCMARK:
     // FIXME: ASYNCMARKs are not implemented so this is a safe approximation.
     W.set(LOAD_CNT, 0);
@@ -94,11 +107,12 @@ Waitcnt decode(const MachineInstr &MI, const IsaVersion &IV) {
 
 MachineBasicBlock::instr_iterator
 getPrecedingWaitsBegin(MachineBasicBlock &MBB,
-                       MachineBasicBlock::instr_iterator It) {
+                       MachineBasicBlock::instr_iterator It,
+                       bool IsExpertMode) {
   MachineBasicBlock::instr_iterator Begin = It;
   while (Begin != MBB.instr_begin()) {
     MachineBasicBlock::instr_iterator Prev = std::prev(Begin);
-    if (!isWaitInstr(*Prev) && !isNonWaitcntMetaInst(*Prev))
+    if (!isWaitInstr(*Prev, IsExpertMode) && !isNonWaitcntMetaInst(*Prev))
       break;
     Begin = Prev;
   }
@@ -1016,7 +1030,8 @@ void emitVCCZRecompute(MachineBasicBlock &MBB,
 }
 
 void PrecedingWaits::add(MachineInstr &MI, const IsaVersion &IV) {
-  assert(isWaitInstr(MI));
+  // Expert mode is the most permissive: the caller has already filtered.
+  assert(isWaitInstr(MI, /*IsExpertMode=*/true));
 
   unsigned Opcode = SIInstrInfo::getNonSoftWaitcntOpcode(MI.getOpcode());
   bool IsSoft = (Opcode != MI.getOpcode());

@@ -76,10 +76,29 @@ static unsigned getGFX12WaitInstr(InstCounterType T) {
   }
 }
 
+/// \returns \p Enc, an S_WAITCNT_DEPCTR immediate, with its VA_VDST and
+/// VM_VSRC fields set to the waits of \p W. Its other fields are unchanged.
+/// VA_VDST_RD and VA_VDST_WR share the VA_VDST field, which gets the stricter
+/// of the two (SIW:2152-2156). A field without a wait is set to its maximum,
+/// i.e. no wait.
+static unsigned encodeDepCtrWaits(unsigned Enc, const Waitcnt &W) {
+  Enc = DepCtr::encodeFieldVmVsrc(Enc, W.get(VM_VSRC));
+  return DepCtr::encodeFieldVaVdst(
+      Enc, std::min(W.get(VA_VDST_RD), W.get(VA_VDST_WR)));
+}
+
+/// \returns the simm16 immediate of the wait instruction \p MI.
+static unsigned getSImm16(const MachineInstr &MI) {
+  int Idx = getNamedOperandIdx(MI.getOpcode(), AMDGPU::OpName::simm16);
+  assert(Idx >= 0 && "wait instruction without simm16");
+  return static_cast<unsigned>(MI.getOperand(Idx).getImm());
+}
+
 WaitcntRewriter::WaitcntRewriter(const GCNSubtarget &ST,
-                                 ArrayRef<AMDGPUInstCounter> Counters)
+                                 ArrayRef<AMDGPUInstCounter> Counters,
+                                 bool IsExpertMode)
     : ST(ST), TII(*ST.getInstrInfo()), IV(getIsaVersion(ST.getCPU())),
-      Counters(Counters) {}
+      Counters(Counters), IsExpertMode(IsExpertMode) {}
 
 Waitcnt WaitcntRewriter::restrictToCounters(Waitcnt W) const {
   Waitcnt Res;
@@ -99,7 +118,8 @@ bool WaitcntRewriter::rewrite(MachineBasicBlock &MBB,
   //  (some inst that isn't a wait but doesn't interact with them in any way)
   //  s_waitcnt
   // ?
-  MachineBasicBlock::instr_iterator Begin = getPrecedingWaitsBegin(MBB, It);
+  MachineBasicBlock::instr_iterator Begin =
+      getPrecedingWaitsBegin(MBB, It, IsExpertMode);
 
   bool Modified = ST.hasExtendedWaitCounts() ? reuseGFX12Plus(Begin, It, W)
                                              : reusePreGFX12(Begin, It, W);
@@ -184,10 +204,10 @@ bool WaitcntRewriter::reusePreGFX12(MachineBasicBlock::instr_iterator Begin,
 bool WaitcntRewriter::reuseGFX12Plus(MachineBasicBlock::instr_iterator Begin,
                                      MachineBasicBlock::instr_iterator It,
                                      Waitcnt &W) {
-  // TODO: S_WAITCNT_DEPCTR/expert mode support.
   bool Modified = false;
   MachineInstr *LoadDsMI = nullptr;
   MachineInstr *StoreDsMI = nullptr;
+  MachineInstr *DepCtrMI = nullptr;
   MachineInstr *SingleMIs[NUM_INST_CNTS] = {};
 
   // When collecting waits, we just keep the first one encountered for reuse.
@@ -220,6 +240,28 @@ bool WaitcntRewriter::reuseGFX12Plus(MachineBasicBlock::instr_iterator Begin,
     case AMDGPU::S_WAIT_STORECNT_DSCNT:
       KeepFirst(StoreDsMI, II);
       break;
+    case AMDGPU::S_WAITCNT_DEPCTR: {
+      // SIW:1955-1995. Only reachable in expert mode (see isWaitInstr).
+      // S_WAITCNT_DEPCTR has fields this pass doesn't track (e.g. SA_SDST),
+      // which must be preserved. The first one is kept for reuse. Further ones
+      // stop waiting on VA_VDST and VM_VSRC, as the kept one now carries those
+      // waits, and are only erased if nothing else is left to wait on.
+      //
+      // Note: SIW instead sets VA_VDST of further ones to the combined wait so
+      // far.
+      if (!DepCtrMI) {
+        DepCtrMI = &II;
+        break;
+      }
+      unsigned Enc = encodeDepCtrWaits(getSImm16(II), Waitcnt());
+      if (Enc == static_cast<unsigned>(DepCtr::getDefaultDepCtrEncoding(ST))) {
+        II.eraseFromParent();
+        Modified = true;
+      } else {
+        Modified |= setSImm16(II, Enc);
+      }
+      break;
+    }
     default: {
       std::optional<InstCounterType> T = counterTypeForInstr(Opcode);
       assert(T && "unexpected instruction in gfx12+ preceding waits");
@@ -277,6 +319,19 @@ bool WaitcntRewriter::reuseGFX12Plus(MachineBasicBlock::instr_iterator Begin,
     }
     Modified |= updateWait(TII, *SingleMIs[T], W.get(T));
     W.clear(T);
+  }
+
+  // Only the VA_VDST and VM_VSRC fields of the kept S_WAITCNT_DEPCTR are
+  // rewritten (SIW:2147-2170). It is erased if nothing is left to wait on.
+  if (DepCtrMI) {
+    unsigned Enc = encodeDepCtrWaits(getSImm16(*DepCtrMI), W);
+    if (Enc == static_cast<unsigned>(DepCtr::getDefaultDepCtrEncoding(ST)))
+      EraseMI(DepCtrMI);
+    else
+      Modified |= setSImm16(*DepCtrMI, Enc);
+    W.clear(VA_VDST_RD);
+    W.clear(VA_VDST_WR);
+    W.clear(VM_VSRC);
   }
 
   return Modified;
@@ -355,12 +410,15 @@ bool WaitcntRewriter::emitGFX12Plus(MachineBasicBlock &MBB,
 
   // Expert scheduling mode counters share S_WAITCNT_DEPCTR. VA_VDST_RD and
   // VA_VDST_WR map to a single hardware field.
+  // A wait at or above a field's maximum (e.g. decoded from a pre-existing
+  // S_WAITCNT_DEPCTR) encodes to the default, which waits on nothing.
   if (W.hasWaitDepctr()) {
-    unsigned Enc = DepCtr::encodeFieldVmVsrc(W.get(VM_VSRC), ST);
-    Enc = DepCtr::encodeFieldVaVdst(
-        Enc, std::min(W.get(VA_VDST_RD), W.get(VA_VDST_WR)));
-    BuildMI(MBB, It, DL, TII.get(AMDGPU::S_WAITCNT_DEPCTR)).addImm(Enc);
-    Modified = true;
+    const unsigned Default = DepCtr::getDefaultDepCtrEncoding(ST);
+    unsigned Enc = encodeDepCtrWaits(Default, W);
+    if (Enc != Default) {
+      BuildMI(MBB, It, DL, TII.get(AMDGPU::S_WAITCNT_DEPCTR)).addImm(Enc);
+      Modified = true;
+    }
   }
 
   return Modified;
@@ -369,8 +427,9 @@ bool WaitcntRewriter::emitGFX12Plus(MachineBasicBlock &MBB,
 Waitcnt WaitcntRewriter::decodePrecedingWaits(
     MachineBasicBlock &MBB, MachineBasicBlock::instr_iterator It) const {
   Waitcnt W;
-  for (MachineInstr &II : make_range(getPrecedingWaitsBegin(MBB, It), It)) {
-    if (!isWaitInstr(II))
+  for (MachineInstr &II :
+       make_range(getPrecedingWaitsBegin(MBB, It, IsExpertMode), It)) {
+    if (!isWaitInstr(II, IsExpertMode))
       continue;
     // Only reachable before the rewrite (the rewrite erases it).
     if (SIInstrInfo::getNonSoftWaitcntOpcode(II.getOpcode()) ==

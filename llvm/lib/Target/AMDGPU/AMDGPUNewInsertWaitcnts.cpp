@@ -1024,7 +1024,7 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
   bool NeedsEntryWait = IsEntryWithWaits;
 
   for (MachineInstr &MI : MBB.instrs()) {
-    if (isWaitInstr(MI)) {
+    if (isWaitInstr(MI, IsExpertMode)) {
       Preceding.add(MI, IV);
       continue;
     }
@@ -1157,7 +1157,7 @@ bool AMDGPUNewInsertWaitcnts::hasPendingSMEM(const State &S) const {
 }
 
 bool AMDGPUNewInsertWaitcnts::apply(const Solution &Sol) {
-  WaitcntRewriter Rewriter(ST, InstCounters);
+  WaitcntRewriter Rewriter(ST, InstCounters, IsExpertMode);
   bool Modified = false;
 
   const auto Rewrite = [&](MachineBasicBlock &MBB,
@@ -1219,6 +1219,14 @@ void AMDGPUNewInsertWaitcnts::checkRewrite(const WaitcntRewriter &Rewriter,
   // value: a field left alone decodes to the counter limit, which never blocks,
   // so values at or above the limit compare equal to ~0u.
   Waitcnt Got = Rewriter.decodePrecedingWaits(MBB, It);
+  // VA_VDST_RD and VA_VDST_WR share one S_WAITCNT_DEPCTR field, which gets the
+  // stricter of the two, and decodes into both.
+  Waitcnt Want = W;
+  if (IsExpertMode) {
+    unsigned VaVdst = std::min(W.get(VA_VDST_RD), W.get(VA_VDST_WR));
+    Want.set(VA_VDST_RD, VaVdst);
+    Want.set(VA_VDST_WR, VaVdst);
+  }
   bool IsVINTERP = It != MBB.instr_end() && SIInstrInfo::isVINTERP(*It);
   for (const AMDGPUInstCounter &IC : InstCounters) {
     InstCounterType T = IC.getType();
@@ -1226,10 +1234,10 @@ void AMDGPUNewInsertWaitcnts::checkRewrite(const WaitcntRewriter &Rewriter,
       return IC.hasLimit() && V >= IC.getLimit() ? ~0u : V;
     };
     unsigned GotV = Normalize(Got.get(T));
-    unsigned WantV = Normalize(W.get(T));
+    unsigned WantV = Normalize(Want.get(T));
     bool OK = (IsVINTERP && T == EXP_CNT) ? GotV <= WantV : GotV == WantV;
     if (!OK) {
-      dbgs() << "Expected " << W << "Got " << Got << "in " << MBB.getName()
+      dbgs() << "Expected " << Want << "Got " << Got << "in " << MBB.getName()
              << '\n';
       llvm_unreachable("emitted waits differ from the solution");
     }
