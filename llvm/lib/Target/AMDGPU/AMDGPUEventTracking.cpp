@@ -304,10 +304,9 @@ void EventTracker::doCompaction() {
       }
       return MayDelete && !R.IsUnique;
     });
-    unsigned NumDeleted = std::distance(CD.Timeline.begin(), It.base());
-    if (NumDeleted)
-      dbgs() << "Deleted " << NumDeleted << " entries from " << MBB->getName()
-             << "\n";
+    LLVM_DEBUG(dbgs() << "[EventTracker] Compaction deleted "
+                      << std::distance(CD.Timeline.begin(), It.base())
+                      << " entries\n");
     CD.Timeline.erase(CD.Timeline.begin(), It.base());
   }
 }
