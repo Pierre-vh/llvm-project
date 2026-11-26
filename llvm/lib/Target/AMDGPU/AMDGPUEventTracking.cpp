@@ -288,22 +288,32 @@ void EventTracker::doCompaction() {
   for (CounterData &CD : Counters) {
     // After compaction, we only want too keep:
     //  - Records that have at least one unique (RU, Kind) pair for the whole
-    //  timeline.
+    //   timeline. Records with no RUs are checked separately, we also keep
+    //   the most recent one of each HWEvent.
     //  - Unique records
     //
     // The reason the stamp is also taken into account is simple: We want to
     // preserve divergent entries. We can have 2 entries at the same stamp, and
     // we must keep both, not just the first one seen during iteration.
+    HWEvents ExistingWithoutRUs;
     DenseMap<std::pair<MCRegUnit, SingleHWEvent>, uint32_t> Existing;
-    auto It = remove_if(reverse(CD.Timeline), [&](const RecordImpl &R) {
+    auto RemovePred = [&](const RecordImpl &R) {
       bool MayDelete = true;
-      for (MCRegUnit RU : R.RegUnits) {
-        auto [It, Inserted] = Existing.try_emplace({RU, R.Kind}, R.Stamp);
-        if (Inserted || It->second == R.Stamp)
+      if (R.RegUnits.empty()) {
+        if (!(ExistingWithoutRUs & R.Kind)) {
+          ExistingWithoutRUs |= R.Kind;
           MayDelete = false;
+        }
+      } else {
+        for (MCRegUnit RU : R.RegUnits) {
+          auto [It, Inserted] = Existing.try_emplace({RU, R.Kind}, R.Stamp);
+          if (Inserted || It->second == R.Stamp)
+            MayDelete = false;
+        }
       }
       return MayDelete && !R.IsUnique;
-    });
+    };
+    auto It = remove_if(reverse(CD.Timeline), RemovePred);
     LLVM_DEBUG(dbgs() << "[EventTracker] Compaction deleted "
                       << std::distance(CD.Timeline.begin(), It.base())
                       << " entries\n");

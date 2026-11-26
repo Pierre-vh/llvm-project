@@ -12,6 +12,10 @@
 //
 // FIXME: All tests use isUnique=false, need to re-think tests and add some
 //        that depend on it.
+//
+// Testcases missing:
+//   - Compaction:
+//      - Check we preserve insts without RUs.
 
 #include "AMDGPUEventTracking.h"
 #include "AMDGPUNewInsertWaitcntsUtils.h"
