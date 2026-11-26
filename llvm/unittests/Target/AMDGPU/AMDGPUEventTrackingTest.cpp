@@ -6,9 +6,12 @@
 //
 //===----------------------------------------------------------------------===//
 
-// FIXME: Tests are extensively written by AI (at least all the new ones);
-//        Carefully review them before publishing any of this upstream.
-//        Do not send a slop grenade!
+// FIXME: Tests are extensively written by AI and cannot go upstream-as is.
+//        They must be rewritten. I need to do a pass over them to check
+//        whether they make sense.
+//
+// FIXME: All tests use isUnique=false, need to re-think tests and add some
+//        that depend on it.
 
 #include "AMDGPUEventTracking.h"
 #include "AMDGPUNewInsertWaitcntsUtils.h"
@@ -27,9 +30,7 @@ namespace {
 
 class AMDGPUGFX12EventTrackingTest : public AMDGPUCodeGenTestBase {
 public:
-  void SetUp() override {
-    setUpImpl("amdgpu12.00-amd-amdhsa", "", "");
-  }
+  void SetUp() override { setUpImpl("amdgpu12.00-amd-amdhsa", "", ""); }
 
   /// \returns the tracker of \p MBB, creating it if needed.
   EventTracker &getTracker(const MachineBasicBlock &MBB) {
@@ -60,7 +61,8 @@ public:
     const GCNSubtarget &ST = MBB.getParent()->getSubtarget<GCNSubtarget>();
 
     EventTracker &ET = enterBlock(MBB);
-    // Same register units as AMDGPUNewInsertWaitcnts (see TrackedRegUnitsCache).
+    // Same register units as AMDGPUNewInsertWaitcnts (see
+    // TrackedRegUnitsCache).
     SmallVector<MCRegUnit, 8> RegUnits;
     for (MachineInstr &MI : MBB) {
       HWEvents Events =
@@ -72,8 +74,8 @@ public:
         getTrackedRegUnits(*ST.getInstrInfo(), *ST.getRegisterInfo(),
                            MBB.getParent()->getRegInfo(), MI, IC.getType(),
                            RegUnits);
-        ET.record(IC.getType(), MI, SingleHWEvent::encode(CounterEvents),
-                  keepUnits(RegUnits));
+        ET.record(IC.getType(), MI, /*IsUnique=*/false,
+                  SingleHWEvent::encode(CounterEvents), keepUnits(RegUnits));
 #if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
         ET.verify();
 #endif
@@ -720,12 +722,12 @@ body:             |
 
   // Fill the counter up to just before the cap.
   for (unsigned I = 0; I < Limit - 2; ++I)
-    ET.record(LOAD_CNT, Load, Ev);
+    ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev);
   EXPECT_EQ(ET.count(AMDGPU::LOAD_CNT), Limit - 2);
   EXPECT_FALSE(ET.isCapped(AMDGPU::LOAD_CNT));
 
   // One more event reaches the cap.
-  ET.record(LOAD_CNT, Load, Ev);
+  ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev);
   EXPECT_EQ(ET.count(AMDGPU::LOAD_CNT), Limit - 1);
   EXPECT_TRUE(ET.isCapped(AMDGPU::LOAD_CNT));
 
@@ -733,7 +735,7 @@ body:             |
   // still increment the wait value of existing records.
   constexpr unsigned Extra = 5;
   for (unsigned I = 0; I < Extra; ++I)
-    ET.record(LOAD_CNT, Load, Ev);
+    ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev);
   EXPECT_EQ(ET.count(AMDGPU::LOAD_CNT), Limit - 1);
   EXPECT_TRUE(ET.isCapped(AMDGPU::LOAD_CNT));
 
@@ -762,7 +764,7 @@ body:             |
 
   // The counter can be capped again afterwards.
   for (unsigned I = 0; I < Limit; ++I)
-    ET.record(LOAD_CNT, Load, Ev);
+    ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev);
   EXPECT_EQ(ET.count(AMDGPU::LOAD_CNT), Limit - 1);
   EXPECT_TRUE(ET.isCapped(AMDGPU::LOAD_CNT));
 }
@@ -794,7 +796,7 @@ body:             |
 
   // Not capped: nothing is removed.
   for (unsigned I = 0; I < 3; ++I)
-    ET.record(LOAD_CNT, Load, Ev);
+    ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev);
   ASSERT_FALSE(ET.isCapped(AMDGPU::LOAD_CNT));
   ET.drainCappedRecords(AMDGPU::LOAD_CNT);
   {
@@ -806,7 +808,7 @@ body:             |
   // Capped, with Extra records at or above the cap.
   constexpr unsigned Extra = 4;
   for (unsigned I = 3; I < Cap + Extra; ++I)
-    ET.record(LOAD_CNT, Load, Ev);
+    ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev);
   ASSERT_TRUE(ET.isCapped(AMDGPU::LOAD_CNT));
   ASSERT_EQ(TrackerRecordsChecker(ET, AMDGPU::LOAD_CNT).size(), Cap + Extra);
 
@@ -827,7 +829,7 @@ body:             |
 
   // One more event brings the oldest record's wait value to the cap; it is
   // removed again.
-  ET.record(LOAD_CNT, Load, Ev);
+  ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev);
   EXPECT_EQ(TrackerRecordsChecker(ET, AMDGPU::LOAD_CNT).front().WaitValue, Cap);
   ET.drainCappedRecords(AMDGPU::LOAD_CNT);
   {
@@ -863,8 +865,8 @@ body:             |
   EventTracker &ET = enterBlock(BB0);
   const unsigned Cap = getCounter(AMDGPU::LOAD_CNT, Counters).getLimit() - 1;
   const SingleHWEvent Ev = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
-  ET.record(LOAD_CNT, Load, Ev);
-  ET.record(LOAD_CNT, Load, Ev);
+  ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev);
+  ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev);
   ASSERT_EQ(ET.count(AMDGPU::LOAD_CNT), 2u);
 
   EXPECT_TRUE(ET.widenCount(AMDGPU::LOAD_CNT));
@@ -880,7 +882,7 @@ body:             |
 
   // Widening twice is a no-op; recording keeps the count at the cap.
   EXPECT_TRUE(ET.widenCount(AMDGPU::LOAD_CNT));
-  ET.record(LOAD_CNT, Load, Ev);
+  ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev);
   {
     auto LoadCnt = TrackerRecordsChecker(ET, AMDGPU::LOAD_CNT);
     EXPECT_EQ(LoadCnt.getCount(), Cap);
@@ -921,13 +923,13 @@ body:             |
 
   // A: L1, L2, then drain L1 away.
   EventTracker &A = enterBlock(BB0);
-  A.record(LOAD_CNT, L1, Ev);
-  A.record(LOAD_CNT, L2, Ev);
+  A.record(LOAD_CNT, L1, /*IsUnique=*/false, Ev);
+  A.record(LOAD_CNT, L2, /*IsUnique=*/false, Ev);
   A.drain(AMDGPU::LOAD_CNT, 1);
 
   // B: only L2.
   EventTracker B(BB0, Counters);
-  B.record(LOAD_CNT, L2, Ev);
+  B.record(LOAD_CNT, L2, /*IsUnique=*/false, Ev);
 
   EXPECT_TRUE(TrackerRecordsChecker(A, AMDGPU::LOAD_CNT)
                   .hasRecords({{AMDGPU::GLOBAL_LOAD_DWORD, 0}}));
@@ -935,7 +937,7 @@ body:             |
   EXPECT_TRUE(A == B);
 
   // Aging A's L2 record makes the trackers differ again.
-  A.record(LOAD_CNT, L1, Ev);
+  A.record(LOAD_CNT, L1, /*IsUnique=*/false, Ev);
   EXPECT_FALSE(A.isTimelineIdentical(AMDGPU::LOAD_CNT, B));
   EXPECT_FALSE(A == B);
 #if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
@@ -983,7 +985,7 @@ TEST_F(AMDGPUGFX12EventTrackingTest, IndeterminateAndDrain) {
   EXPECT_EQ(ET.count(AMDGPU::STORE_CNT), Cap);
   EXPECT_TRUE(TrackerRecordsChecker(ET, AMDGPU::STORE_CNT).empty());
 
-  ET.record(STORE_CNT, Load,
+  ET.record(STORE_CNT, Load, /*IsUnique=*/false,
             SingleHWEvent::encode(HWEvents::VMEM_WRITE_ACCESS));
   EXPECT_EQ(ET.count(AMDGPU::STORE_CNT), Cap);
 
@@ -1006,9 +1008,10 @@ TEST_F(AMDGPUGFX12EventTrackingTest, PendingEventsCache) {
 
   EventTracker &ET = enterBlock(BB0);
   // STORE_CNT tracks two kinds; the MIs do not matter to the tracker.
-  ET.record(STORE_CNT, L0,
+  ET.record(STORE_CNT, L0, /*IsUnique=*/false,
             SingleHWEvent::encode(HWEvents::SCRATCH_WRITE_ACCESS));
-  ET.record(STORE_CNT, L1, SingleHWEvent::encode(HWEvents::VMEM_WRITE_ACCESS));
+  ET.record(STORE_CNT, L1, /*IsUnique=*/false,
+            SingleHWEvent::encode(HWEvents::VMEM_WRITE_ACCESS));
   EXPECT_EQ(ET.getPendingEvents(AMDGPU::STORE_CNT),
             HWEvents::SCRATCH_WRITE_ACCESS | HWEvents::VMEM_WRITE_ACCESS);
 
@@ -1097,9 +1100,9 @@ TEST_F(AMDGPUGFX12EventTrackingTest, RegUnitsYoungestAndHints) {
   const MCRegUnit L0Units[] = {RU(1), RU(2)};
   const MCRegUnit L1Units[] = {RU(2), RU(3)};
   const MCRegUnit L2Units[] = {RU(4)};
-  ET.record(LOAD_CNT, L0, Ev, L0Units);
-  ET.record(LOAD_CNT, L1, Ev, L1Units);
-  ET.record(LOAD_CNT, L2, Ev, L2Units);
+  ET.record(LOAD_CNT, L0, /*IsUnique=*/false, Ev, L0Units);
+  ET.record(LOAD_CNT, L1, /*IsUnique=*/false, Ev, L1Units);
+  ET.record(LOAD_CNT, L2, /*IsUnique=*/false, Ev, L2Units);
 #if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
   ET.verify();
 #endif
@@ -1145,7 +1148,7 @@ TEST_F(AMDGPUGFX12EventTrackingTest, RegUnitsYoungestAndHints) {
   EXPECT_EQ(rangeSize(ET.getTimeline(T, RU(1))), 0u);
 
   // A new record of an existing register unit becomes its youngest.
-  ET.record(LOAD_CNT, L0, Ev, L0Units);
+  ET.record(LOAD_CNT, L0, /*IsUnique=*/false, Ev, L0Units);
   EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(2)), 0u);
   EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(3)), 2u);
   EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(4)), 1u);
@@ -1171,10 +1174,10 @@ TEST_F(AMDGPUGFX12EventTrackingTest, RegUnitsDrainCappedRecords) {
 
   // The oldest record has its own register unit, all the others share another
   // one.
-  ET.record(LOAD_CNT, L0, Ev, keepUnits(RU(9)));
+  ET.record(LOAD_CNT, L0, /*IsUnique=*/false, Ev, keepUnits(RU(9)));
   constexpr unsigned Extra = 3;
   for (unsigned I = 1; I < Cap + Extra; ++I)
-    ET.record(LOAD_CNT, L1, Ev, keepUnits(RU(7)));
+    ET.record(LOAD_CNT, L1, /*IsUnique=*/false, Ev, keepUnits(RU(7)));
   ASSERT_TRUE(ET.isCapped(T));
   EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(9)), Cap + Extra - 1);
   EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(7)), 0u);
@@ -1230,11 +1233,11 @@ body:             |
 
   constexpr InstCounterType T = AMDGPU::LOAD_CNT;
   const SingleHWEvent Ev = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
-  enterBlock(BB0).record(LOAD_CNT, A, Ev, keepUnits(RU(1)));
-  enterBlock(BB1).record(LOAD_CNT, B, Ev, keepUnits(RU(2)));
+  enterBlock(BB0).record(LOAD_CNT, A, /*IsUnique=*/false, Ev, keepUnits(RU(1)));
+  enterBlock(BB1).record(LOAD_CNT, B, /*IsUnique=*/false, Ev, keepUnits(RU(2)));
   EventTracker &ET2 = enterBlock(BB2);
-  ET2.record(LOAD_CNT, C, Ev, keepUnits({RU(1), RU(3)}));
-  ET2.record(LOAD_CNT, D, Ev, keepUnits(RU(4)));
+  ET2.record(LOAD_CNT, C, /*IsUnique=*/false, Ev, keepUnits({RU(1), RU(3)}));
+  ET2.record(LOAD_CNT, D, /*IsUnique=*/false, Ev, keepUnits(RU(4)));
 
   // bb.1: A = 1, B = 0. bb.2: A = 2, C = 1, D = 0.
   // Merged: A = 1, B = 0, C = 1, D = 0.
@@ -1270,12 +1273,12 @@ TEST_F(AMDGPUGFX12EventTrackingTest, SinglePredecessorJoin) {
       SingleHWEvent::encode(HWEvents::VMEM_WRITE_ACCESS);
 
   EventTracker &ET0 = enterBlock(BB0);
-  ET0.record(LOAD_CNT, L0, Read, keepUnits(RU(1)));
-  ET0.record(LOAD_CNT, L1, Read, keepUnits({RU(2), RU(3)}));
-  ET0.record(STORE_CNT, L1, Write);
+  ET0.record(LOAD_CNT, L0, /*IsUnique=*/false, Read, keepUnits(RU(1)));
+  ET0.record(LOAD_CNT, L1, /*IsUnique=*/false, Read, keepUnits({RU(2), RU(3)}));
+  ET0.record(STORE_CNT, L1, /*IsUnique=*/false, Write);
   ET0.markIndeterminate(AMDGPU::STORE_CNT);
   ET0.drain(AMDGPU::LOAD_CNT, 1);
-  ET0.record(LOAD_CNT, L0, Read, keepUnits(RU(1)));
+  ET0.record(LOAD_CNT, L0, /*IsUnique=*/false, Read, keepUnits(RU(1)));
 
   // bb.1 has a single predecessor: fast path.
   EventTracker &ET1 = enterBlock(BB1);
@@ -1299,7 +1302,7 @@ TEST_F(AMDGPUGFX12EventTrackingTest, SinglePredecessorJoin) {
 
   // Two records of L0 in bb.0 (as if one came over a backedge): the single
   // predecessor join still collapses them.
-  ET0.record(LOAD_CNT, L0, Read, keepUnits(RU(1)));
+  ET0.record(LOAD_CNT, L0, /*IsUnique=*/false, Read, keepUnits(RU(1)));
   ASSERT_EQ(rangeSize(ET0.getTimeline(AMDGPU::LOAD_CNT)), 3u);
   EventTracker &ET1Dup = enterBlock(BB1);
   Merged.enterBlock({&ET0, &ET0});

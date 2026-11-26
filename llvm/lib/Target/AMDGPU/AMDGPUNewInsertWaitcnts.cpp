@@ -839,7 +839,9 @@ void AMDGPUNewInsertWaitcnts::recordEvents(State &S, MachineInstr &MI) {
     RecordedEvents |= CounterEvents;
 
     const InstCounterType T = IC.getType();
-    S.ET.record(T, MI, SingleHWEvent::encode(CounterEvents),
+    /// Set IsUnique for records where we may need to scan the timeline.
+    bool IsUnique = TII.isNonAsyncLdsDmaWrite(MI) || TII.isSMRD(MI);
+    S.ET.record(T, MI, IsUnique, SingleHWEvent::encode(CounterEvents),
                 TrackedRegUnits.getRegUnits(MI, T));
   }
   assert(RecordedEvents == Events && "event has no counter");
@@ -1095,6 +1097,9 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
     Sol[MBB].NopAfterAtEnd = PWA.AlwaysGDS && PWA.W.hasWait() &&
                              isNextNonMetaEndpgm(MBB, MBB.instr_end());
   }
+
+  // Before leaving the block, perform compaction to reduce the amount of state we hold.
+  S.ET.doCompaction();
 }
 
 bool AMDGPUNewInsertWaitcnts::isSafeToDeallocVGPRs(

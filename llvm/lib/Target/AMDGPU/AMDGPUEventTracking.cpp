@@ -200,7 +200,7 @@ void EventTracker::enterBlock(ArrayRef<const EventTracker *> Preds) {
   recordIncomings(Preds);
 }
 
-void EventTracker::record(InstCounterType T, MachineInstr &MI,
+void EventTracker::record(InstCounterType T, MachineInstr &MI, bool IsUnique,
                           SingleHWEvent Kind, ArrayRef<MCRegUnit> RegUnits) {
   CounterData &CD = Counters[T];
   assert(CD.isTracked() && "recording on an untracked counter");
@@ -218,7 +218,7 @@ void EventTracker::record(InstCounterType T, MachineInstr &MI,
   // NOTE: Unlike recordIncomings, we do not merge with a previous record of
   // the same MachineInstr. Having two such records is fine: one is carried
   // over from a backedge and the other is from a more recent iteration.
-  CD.Timeline.emplace_back(MI, Kind, CD.Clock, RegUnits);
+  CD.Timeline.emplace_back(MI, IsUnique, Kind, CD.Clock, RegUnits);
 
   CD.PendingEventsCache |= Kind;
   for (MCRegUnit RU : RegUnits)
@@ -282,6 +282,34 @@ void EventTracker::drain(InstCounterType T, unsigned N) {
 #ifdef EXPENSIVE_CHECKS
   verify();
 #endif
+}
+
+void EventTracker::doCompaction() {
+  for (CounterData &CD : Counters) {
+    // After compaction, we only want too keep:
+    //  - Records that have at least one unique (RU, Kind) pair for the whole
+    //  timeline.
+    //  - Unique records
+    //
+    // The reason the stamp is also taken into account is simple: We want to
+    // preserve divergent entries. We can have 2 entries at the same stamp, and
+    // we must keep both, not just the first one seen during iteration.
+    DenseMap<std::pair<MCRegUnit, SingleHWEvent>, uint32_t> Existing;
+    auto It = remove_if(reverse(CD.Timeline), [&](const RecordImpl &R) {
+      bool MayDelete = true;
+      for (MCRegUnit RU : R.RegUnits) {
+        auto [It, Inserted] = Existing.try_emplace({RU, R.Kind}, R.Stamp);
+        if (Inserted || It->second == R.Stamp)
+          MayDelete = false;
+      }
+      return MayDelete && !R.IsUnique;
+    });
+    unsigned NumDeleted = std::distance(CD.Timeline.begin(), It.base());
+    if (NumDeleted)
+      dbgs() << "Deleted " << NumDeleted << " entries from " << MBB->getName()
+             << "\n";
+    CD.Timeline.erase(CD.Timeline.begin(), It.base());
+  }
 }
 
 void EventTracker::markIndeterminate(InstCounterType T) {
@@ -534,6 +562,8 @@ void EventTracker::mergeIncomings(CounterData &OldCData,
         // MachineInstr.
         assert(It->second.first.Kind == PredEntry.Kind &&
                "records of the same MachineInstr have different kinds");
+        assert(It->second.first.IsUnique == PredEntry.IsUnique &&
+               "records of the same MachineInstr have IsUnique values");
         assert(It->second.first.RegUnits == PredEntry.RegUnits &&
                "records of the same MachineInstr have different register "
                "units");

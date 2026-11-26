@@ -58,6 +58,24 @@
 ///         - Tricky, handle differences in IC
 ///       - Use unique_ptr in vector so holes don't matter
 ///         - Need deep copy op which is ugly.
+///
+/// Current short term FIXMEs to do:
+///   - Update docs; API should clearly document the contract enforced by
+///     "doCompaction()".
+///   - Improve API a bit:
+///     - Add a "Context" object that needs to be overriden by the client.
+///       - Unique the (MI, Kind, RU) pair into a single pointer
+///       - Holds the InstCounterInfo
+///     - Add query to get wait for last (RU, Kind) (or fold into current query)
+///     - Make timeline iteration only look at unique insts
+///      (+ rename unique to something like "preserves identity", maybe part of a
+///         "policy" thing).
+///     - Add timeline iterator to iterate most recent records that touch
+///       a RU and/or a Kind; allows looking at divergent code.
+/// Other thoughts
+///   - Consider only putting the the (RU, Kind) thing into the cache, and
+///     promote the cache to being an actual storage place? That'd simplify some
+///     queries I think.
 //
 //===----------------------------------------------------------------------===//
 
@@ -84,11 +102,13 @@ namespace et_detail {
 
 /// Storage structure for individual records of events in the EventTracker.
 struct RecordImpl {
-  RecordImpl(MachineInstr &MI, SingleHWEvent Kind, uint32_t Stamp,
-             ArrayRef<MCRegUnit> RegUnits)
-      : MI(&MI), Kind(Kind), Stamp(Stamp), RegUnits(RegUnits) {}
+  RecordImpl(MachineInstr &MI, bool IsUnique, SingleHWEvent Kind,
+             uint32_t Stamp, ArrayRef<MCRegUnit> RegUnits)
+      : MI(&MI), IsUnique(IsUnique), Kind(Kind), Stamp(Stamp),
+        RegUnits(RegUnits) {}
 
   MachineInstr *MI = nullptr;
+  bool IsUnique;
   SingleHWEvent Kind;
 
   /// Value of the owning \ref CounterData::Clock when this record was
@@ -257,20 +277,9 @@ public:
   /// order. May contain this EventTracker if the MBB is its own predecessor.
   void enterBlock(ArrayRef<const EventTracker *> Preds);
 
-  /// Record an event \p Kind of the MachineInstr \p MI on the counter \p T.
-  /// This ages all pre-existing records of \p T by one.
-  /// \pre \p T is tracked and \p Kind belongs to its event set.
-  ///
-  /// \p RegUnits are the register units that depend on the completion of the
-  /// event (e.g. written by a load), and are used to efficiently find the
-  /// youngest record of a register unit (see \ref getWaitValueForYoungest and
-  /// \ref getTimeline). They must be sorted and unique. All records of a
-  /// MachineInstr in a counter must have the same register units (see
-  /// \ref enterBlock).
-  /// \p RegUnits is not copied: the array must outlive this tracker and every
-  /// tracker the record is imported into through \ref enterBlock.
-  void record(InstCounterType T, MachineInstr &MI, SingleHWEvent Kind,
-              ArrayRef<MCRegUnit> RegUnits = {});
+  /// FIXME: Rewrite docs
+  void record(InstCounterType T, MachineInstr &MI, bool IsUnique,
+              SingleHWEvent Kind, ArrayRef<MCRegUnit> RegUnits = {});
 
   /// Set the \ref count of \p T to its limit ( \ref isCapped returns true).
   /// The timeline is unaffected. If the counter isn't tracked or has no limit,
@@ -288,6 +297,13 @@ public:
   /// - There are no records in the timeline with a wait value >= \p N.
   /// If \p N = 0, then \p T is no longer in the indeterminate state.
   void drain(InstCounterType T, unsigned N = 0);
+
+  /// Performs compaction of the timeline.
+  /// Any record that is not marked as "unique", and is shadowed fully by newer
+  /// records is deleted. The remaining timeline will only contain unique
+  /// records, and records that are the only representative for one or more
+  /// (Kind, RU) combination.
+  void doCompaction();
 
   /// Mark \p T as being indeterminate, which means that we only track a subset
   /// of events.
