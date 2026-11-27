@@ -531,11 +531,31 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsBefore(const State &S,
   Waitcnt Kept = Preceding.CombinedWaits;
   Waitcnt Rest = ExtraWait;
 
+  Waitcnt LocalApplyOnly;
+  if (!ApplyOnly)
+    ApplyOnly = &LocalApplyOnly;
+
+  Waitcnt Dep;
+  if (MI) {
+    Dep = getWaitsRequiredBy(S, *MI);
+    removeWaitsResolvedByHardware(*MI, Dep, ApplyOnly);
+  }
+
+  // The waits in ApplyOnly are applied to the state even though they are not
+  // emitted, so soft waits they cover are redundant. This matches the legacy
+  // SIInsertWaitcnts, which applies them before simplifying the soft waits
+  // already in the code. See the FIXME in removeWaitsResolvedByHardware.
+  const unsigned ApplyOnlyXcnt = ApplyOnly->get(X_CNT);
   for (const Waitcnt &Soft : Preceding.SoftWaits) {
-    if (OptNone)
+    if (OptNone) {
       Kept = Kept.combined(Soft);
-    else
-      Rest = Rest.combined(simplifySoftWait(S, Soft));
+      continue;
+    }
+    Waitcnt Simplified = simplifySoftWait(S, Soft);
+    if (ApplyOnlyXcnt != ~0u && Simplified.get(X_CNT) != ~0u &&
+        Simplified.get(X_CNT) >= ApplyOnlyXcnt)
+      Simplified.clear(X_CNT);
+    Rest = Rest.combined(Simplified);
   }
 
   if (Preceding.SeenLDSDirectWait) {
@@ -545,12 +565,6 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsBefore(const State &S,
   }
 
   // TODO: WAIT_ASYNCMARK in the preceding waits (App. B).
-
-  Waitcnt Dep;
-  if (MI) {
-    Dep = getWaitsRequiredBy(S, *MI);
-    removeWaitsResolvedByHardware(*MI, Dep, ApplyOnly);
-  }
 
   Rest = Rest.combined(Dep);
   removeImpliedWaits(S, Kept.combined(Rest), Rest);
@@ -568,12 +582,16 @@ void AMDGPUNewInsertWaitcnts::removeWaitsResolvedByHardware(
 
   // VMEM address translations happen in order, so a VMEM access doesn't need
   // to wait on X_CNT for its own dependencies: its translation, and thus its
-  // register writes, come after those of every older VMEM (SIW:2578-2584). The
-  // wait is still applied to the state, like in the old pass.
+  // register writes, come after those of every older VMEM. The wait is still
+  // applied to the state, like in the legacy SIInsertWaitcnts.
   //
   // FIXME: Applying the wait to the state may be unsafe and must be
   // reevaluated. It covers MI's own WAR, but not a later def of an older
-  // VMEM's address register: that translation may still be in flight.
+  // VMEM's address register: that translation may still be in flight. The
+  // applied wait also makes soft X_CNT waits before MI (e.g. from the memory
+  // legalizer) look redundant, so they are dropped (see getWaitsBefore). The
+  // legacy SIInsertWaitcnts is potentially unsafe here as well, but we aim for
+  // parity with it for now.
   if (Dep.get(X_CNT) != ~0u && isVmemAccess(TII, MI)) {
     if (ApplyOnly)
       ApplyOnly->set(X_CNT, Dep.get(X_CNT));
