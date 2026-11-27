@@ -234,8 +234,8 @@ private:
   /// Simplifies the soft wait \p W in \p S. Must not be used at -O0.
   Waitcnt simplifySoftWait(const State &S, Waitcnt W) const;
 
-  /// \returns \p W without its LOAD_CNT wait if only cache invalidates are
-  /// pending on LOAD_CNT.
+  /// \returns \p W without its LOAD_CNT wait if, ignoring stores, only cache
+  /// invalidates are pending on LOAD_CNT.
   Waitcnt removeVmemInvOnlyWait(const State &S, Waitcnt W) const;
 
   /// Applies the wait \p W to \p S. Non-zero waits on out-of-order counters
@@ -714,9 +714,9 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsRequiredBy(const State &S,
     addDependencyWaits(W, S, Q, MI, IC);
   }
 
-  // Counters that must be empty before MI. The old pass simplifies these like
-  // any other wait (SIW:2567), and also drops a return's INV-only LOAD wait
-  // (SIW:2340), even at -O0.
+  // Counters that must be empty before MI, simplified like any other wait,
+  // even at -O0. At a return, a LOAD_CNT wait that only drains cache
+  // invalidates is dropped too (see removeVmemInvOnlyWait).
   Waitcnt Empty = removeNoOpWaits(S, getAlwaysRequiredWaitsBefore(MI));
   if (isFunctionReturn(MI))
     Empty = removeVmemInvOnlyWait(S, Empty);
@@ -969,15 +969,23 @@ Waitcnt AMDGPUNewInsertWaitcnts::removeVmemInvOnlyWait(const State &S,
   static constexpr HWEvents VmemStoreEvents =
       HWEvents::VMEM_WRITE_ACCESS | HWEvents::SCRATCH_WRITE_ACCESS;
 
-  // FIXME: Potential bug inherited from the old pass. On targets without
-  // vscnt, stores are counted on LOAD_CNT, but they are masked out below, so a
-  // soft vmcnt wait is dropped even when stores are still in flight, e.g.
-  // `buffer_inv; global_store; <soft vmcnt(0) from a release fence>`.
-  // [unproven]: no repro yet. Dropping the store mask would be the
-  // conservative fix.
+  // GLOBAL_INV/BUFFER_INV increment LOAD_CNT but write no VGPRs, so a wait
+  // that only drains them can be dropped. On targets without vscnt, stores are
+  // also counted on LOAD_CNT; they are ignored here, like in the old pass.
   //
-  // GLOBAL_INV/BUFFER_INV increment LOAD_CNT but write no VGPRs: a wait that
-  // only drains them can be dropped (simplifyVmemInvOnlyWait, SIW:566-573).
+  // At a return, ignoring stores is safe: callers already assume a callee may
+  // leave stores in flight (see setStateOnFunctionEntryOrReturn).
+  //
+  // FIXME: Unproven theory, no repro yet: elsewhere, ignoring stores may drop
+  // a wait they need, e.g.
+  // `buffer_inv; global_store; <soft vmcnt(0) from a release fence>`. If this
+  // turns out to be real, not ignoring stores would be the conservative fix.
+  //
+  // Deviation from the old pass: it only clears pending events on a wait for
+  // 0, so after a partial wait the drained loads still count as pending and
+  // keep the wait. Here, a partial wait drains loads precisely, so the wait is
+  // dropped more often, e.g. a return after `vmcnt(1)` with only a
+  // `buffer_inv` and a scratch store left in flight.
   if ((S.ET.getPendingEvents(LOAD_CNT) - VmemStoreEvents) ==
       HWEvents::VMEM_INV_ACCESS)
     W.set(LOAD_CNT, ~0u);
