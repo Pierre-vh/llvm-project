@@ -913,15 +913,17 @@ bool AMDGPUNewInsertWaitcnts::isOutOfOrder(const State &S,
       (T == X_CNT && Events.contains(HWEvents::SMEM_GROUP)))
     return true;
 
+  // Without vscnt, LOAD_CNT also counts stores, and all of these events
+  // complete in order with respect to each other. This includes the untracked
+  // stores of an indeterminate LOAD_CNT (from the caller or a callee), which
+  // are older than every tracked event.
+  if (T == LOAD_CNT && !ST.hasVscnt())
+    return false;
+
   if (S.ET.isIndeterminate(T))
     return true;
 
   if (T == LOAD_CNT) {
-    // Without vscnt, LOAD_CNT also counts stores, and all of these events
-    // complete in order with respect to each other.
-    if (!ST.hasVscnt())
-      return false;
-
     // Without extended counters, sampler/BVH reads are equivalent to
     // VMEM_READ_ACCESS.
     if (!ST.hasExtendedWaitCounts() && (Events & ExtendedImageEvents).any()) {
