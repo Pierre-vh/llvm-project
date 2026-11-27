@@ -1070,11 +1070,9 @@ void AMDGPUNewInsertWaitcnts::recordEvents(State &S, MachineInstr &MI) {
   // For in-order counters, drain any records above the cap.
   for (const AMDGPUInstCounter &IC : InstCounters) {
     InstCounterType T = IC.getType();
-    // TODO: Check whether this is also safe for X_CNT, i.e. whether the
-    // hardware can never have more than (limit - 1) address translations
-    // outstanding. The old pass waits for such records (e.g. S_WAIT_XCNT 62
-    // after 65 VMEM stores in wait-xcnt.mir).
-    if (T == X_CNT)
+    // TODO: Check whether this is also safe for X_CNT and expert scheduling
+    // counters.
+    if (T == X_CNT || T == VM_VSRC || T == VA_VDST_WR || T == VA_VDST_RD)
       continue;
     if (!isOutOfOrder(S, T))
       S.ET.drainCappedRecords(T);
