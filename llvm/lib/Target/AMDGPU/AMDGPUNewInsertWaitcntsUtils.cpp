@@ -1155,7 +1155,8 @@ void PrecedingWaits::add(MachineInstr &MI, const IsaVersion &IV) {
   }
 
   Waitcnt W = decode(MI, IV);
-  if (IsSoft)
+  // S_WAITCNT_DEPCTR has no soft variant but is simplified like a soft inst.
+  if (IsSoft || Opcode == AMDGPU::S_WAITCNT_DEPCTR)
     SoftWaits.push_back(W);
   else
     CombinedWaits = CombinedWaits.combined(W);

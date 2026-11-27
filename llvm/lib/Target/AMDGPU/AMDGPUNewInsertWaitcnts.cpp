@@ -675,9 +675,13 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsRequiredBy(const State &S,
     return W;
   }
 
+  // Don't check the operands of S_ENDGPM, they only mark liveness and don't
+  // require any waits.
+  const bool CheckOperands = !isEndPgm(MI);
+
   for (const AMDGPUInstCounter &IC : InstCounters) {
     const InstCounterType T = IC.getType();
-    if (S.ET.getTimeline(T).empty())
+    if (!CheckOperands || S.ET.getTimeline(T).empty())
       continue;
 
     // Everything that doesn't depend on the record is computed once here, and
@@ -1113,11 +1117,25 @@ AMDGPUNewInsertWaitcnts::getWaitsForcedAfter(const MachineInstr &MI) const {
 }
 
 Waitcnt AMDGPUNewInsertWaitcnts::getEntryWait() const {
-  // Pre-gfx12, the old pass emits `S_WAITCNT 0`, i.e. vm/exp/lgkm (SIW:3524).
-  // TODO(gfx12+): the old pass emits S_WAIT_LOADCNT_DSCNT 0 plus one wait per
-  // extended counter, skipping STORE/X/ASYNC/TENSOR and counters the target
-  // lacks, plus S_WAITCNT_DEPCTR in expert mode (SIW:3496-3522).
-  return getAllZeroWaitcnt();
+  // FIXME: Should we even use `getAllZeroWaitcnt` at this point if
+  // we clear all of these? Maybe this should be its own function.
+  Waitcnt W = getAllZeroWaitcnt();
+  if (!ST.hasExtendedWaitCounts())
+    return W;
+
+  if (!ST.hasImageInsts()) {
+    W.clear(EXP_CNT);
+    W.clear(SAMPLE_CNT);
+    W.clear(BVH_CNT);
+  }
+
+  if (!ST.hasAnyBVHInsts())
+    W.clear(BVH_CNT);
+
+  W.clear(VA_VDST_RD);
+  W.clear(VA_VDST_WR);
+  W.clear(VM_VSRC);
+  return W;
 }
 
 Waitcnt AMDGPUNewInsertWaitcnts::getAllZeroWaitcnt(ZeroWaitFlags Flags) const {
