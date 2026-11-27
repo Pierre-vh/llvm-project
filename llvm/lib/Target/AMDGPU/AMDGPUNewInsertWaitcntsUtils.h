@@ -507,6 +507,7 @@ public:
     bool HasVMemLoad;
     bool HasVMemStore;
     bool LoadedValueUsedInLoop = false;
+    bool DSFlushCandidate = false;
     DenseSet<MCRegUnit> UsedVectorUnits;
   };
 

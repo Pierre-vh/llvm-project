@@ -139,11 +139,20 @@ private:
                  const DenseSet<const MachineBasicBlock *> &ForceDrain,
                  Solution &Sol);
 
+  /// Counters to drain at the end of a loop preheader.
+  struct PreheaderFlush {
+    /// Wait for all VMEM loads (LOAD_CNT, SAMPLE_CNT, BVH_CNT).
+    bool VmCnt = false;
+    /// Wait for all DS accesses (DS_CNT). GFX12+ only.
+    bool DsCnt = false;
+  };
+
   /// \param S the state of \p MBB before its terminator
   /// \param MBB a basic block which may be a loop preheader.
-  /// \returns true if \p MBB is a loop preheader, and we must wait for all
-  /// loads (LOADCNT/vmcnt) at the end of \p MBB.
-  bool shouldFlushPreheader(const State &S, const MachineBasicBlock &MBB);
+  /// \returns the counters to drain at the end of \p MBB if it is a loop
+  /// preheader
+  PreheaderFlush shouldFlushPreheader(const State &S,
+                                      const MachineBasicBlock &MBB);
 
   /// \returns true if sending the dealloc VGPRs message before an S_ENDPGM
   /// reached with state \p S is safe and useful: some store is in flight (the
@@ -445,23 +454,45 @@ struct PendingWaitAfter {
   bool AlwaysGDS = false; // came from an always-GDS instruction
 };
 
-bool AMDGPUNewInsertWaitcnts::shouldFlushPreheader(
-    const State &S, const MachineBasicBlock &MBB) {
+AMDGPUNewInsertWaitcnts::PreheaderFlush
+AMDGPUNewInsertWaitcnts::shouldFlushPreheader(const State &S,
+                                              const MachineBasicBlock &MBB) {
+  PreheaderFlush F;
   const WaitcntLoopPreheaderInfo::Entry *L = LoopPreInfo.getPreheaderInfo(MBB);
-  if (!L || L->LoadedValueUsedInLoop)
-    return false;
+  if (!L)
+    return F;
 
   bool StoreOnlyLoop = !ST.hasVscnt() && L->HasVMemStore && !L->HasVMemLoad;
   bool LoadsUnused = L->HasVMemLoad && ST.hasVmemWriteVgprInOrder();
-  if (!StoreOnlyLoop && !LoadsUnused)
-    return false;
+  bool VmCandidate =
+      !L->LoadedValueUsedInLoop && (StoreOnlyLoop || LoadsUnused);
+  if (!VmCandidate && !L->DSFlushCandidate)
+    return F;
 
+  // Vector units used in the loop with a VMEM load pending at the end of the
+  // preheader.
   // NOTE: This is a bit ugly (nested loop) but is not on the hot path.
-  return any_of(S.ET.getTimeline(LOAD_CNT), [&](const EventTrackerRecord &R) {
-    return any_of(R.getRegUnits(), [&](MCRegUnit RU) {
-      return L->UsedVectorUnits.contains(RU);
-    });
-  });
+  SmallDenseSet<MCRegUnit, 8> VMemLoadedUnits;
+  for (InstCounterType T : {LOAD_CNT, SAMPLE_CNT, BVH_CNT}) {
+    for (const EventTrackerRecord &R : S.ET.getTimeline(T)) {
+      for (MCRegUnit RU : R.getRegUnits()) {
+        if (L->UsedVectorUnits.contains(RU))
+          VMemLoadedUnits.insert(RU);
+      }
+    }
+  }
+  F.VmCnt = VmCandidate && !VMemLoadedUnits.empty();
+
+  // A unit with both a VMEM load and a DS access pending (e.g. FLAT, which
+  // records on both counters) counts as VMEM only, as in SIW.
+  F.DsCnt = L->DSFlushCandidate &&
+            any_of(S.ET.getTimeline(DS_CNT), [&](const EventTrackerRecord &R) {
+              return any_of(R.getRegUnits(), [&](MCRegUnit RU) {
+                return L->UsedVectorUnits.contains(RU) &&
+                       !VMemLoadedUnits.contains(RU);
+              });
+            });
+  return F;
 }
 
 Waitcnt AMDGPUNewInsertWaitcnts::getWaitsAtEnd(
@@ -475,9 +506,14 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsAtEnd(
     W = removeNoOpWaits(S, getAllZeroWaitcnt(ZW_ForceAll));
   }
 
-  if (shouldFlushPreheader(S, MBB)) { // recomputed every visit (W7)
-    waitForAll(W, S, LOAD_CNT); // vmcnt(0) at the preheader end (SIW:2616-2620)
+  // FIXME?: Recomputed every visit; is that fine or can we do better?
+  PreheaderFlush F = shouldFlushPreheader(S, MBB);
+  if (F.VmCnt) {
+    for (InstCounterType T : {LOAD_CNT, SAMPLE_CNT, BVH_CNT})
+      waitForAll(W, S, T);
   }
+  if (F.DsCnt)
+    waitForAll(W, S, DS_CNT);
 
   return W;
 }
