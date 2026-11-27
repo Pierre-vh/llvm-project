@@ -232,7 +232,7 @@ static bool hasCounter(const GCNSubtarget &ST, InstCounterType T) {
     // TODO: GFX13 has async LDS DMA instructions that use ASYNC_CNT but lacks
     // FeatureAsynccnt (and has a zero asynccnt bit width), so ASYNC_CNT is
     // omitted there. Fix the target definition.
-    return ST.hasAsynccnt();
+    return ST.hasAsynccnt() || ST.hasGFX13Insts();
   case TENSOR_CNT:
     return ST.hasGFX1250Insts();
   default:

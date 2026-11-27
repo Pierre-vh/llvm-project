@@ -279,8 +279,8 @@ private:
 #ifndef NDEBUG
   /// Asserts that the rewritten preceding waits of \p It wait for exactly \p W.
   void checkRewrite(const WaitcntRewriter &Rewriter, MachineBasicBlock &MBB,
-                    MachineBasicBlock::instr_iterator It,
-                    const Waitcnt &W) const;
+                    MachineBasicBlock::instr_iterator It, const Waitcnt &W,
+                    bool NopAfter) const;
 #endif
 
   /// \returns the wait at the start of a non-entry function, for the
@@ -1411,7 +1411,7 @@ bool AMDGPUNewInsertWaitcnts::apply(const Solution &Sol) {
                            bool NopAfter) {
     Modified |= Rewriter.rewrite(MBB, It, W, NopAfter);
 #ifndef NDEBUG
-    checkRewrite(Rewriter, MBB, It, W);
+    checkRewrite(Rewriter, MBB, It, W, NopAfter);
 #endif
   };
 
@@ -1459,12 +1459,23 @@ bool AMDGPUNewInsertWaitcnts::apply(const Solution &Sol) {
 void AMDGPUNewInsertWaitcnts::checkRewrite(const WaitcntRewriter &Rewriter,
                                            MachineBasicBlock &MBB,
                                            MachineBasicBlock::instr_iterator It,
-                                           const Waitcnt &W) const {
+                                           const Waitcnt &W,
+                                           bool NopAfter) const {
   // The rewritten preceding waits must wait for exactly W. A VINTERP's original
   // waitexp may be stronger than W on EXP_CNT. Encodings have no "no wait"
   // value: a field left alone decodes to the counter limit, which never blocks,
   // so values at or above the limit compare equal to ~0u.
-  Waitcnt Got = Rewriter.decodePrecedingWaits(MBB, It);
+  //
+  // With NopAfter, the rewrite put an S_NOP between the waits and It, which
+  // stops the preceding-waits scan: decode from the S_NOP instead.
+  MachineBasicBlock::instr_iterator DecodeIt = It;
+  if (NopAfter) {
+    assert(DecodeIt != MBB.instr_begin() &&
+           std::prev(DecodeIt)->getOpcode() == AMDGPU::S_NOP &&
+           "expected the S_NOP inserted after the waits");
+    DecodeIt = std::prev(DecodeIt);
+  }
+  Waitcnt Got = Rewriter.decodePrecedingWaits(MBB, DecodeIt);
   // VA_VDST_RD and VA_VDST_WR share one S_WAITCNT_DEPCTR field, which gets the
   // stricter of the two, and decodes into both.
   Waitcnt Want = W;

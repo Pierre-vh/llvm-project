@@ -428,7 +428,7 @@ static bool isLTOPreLink(ThinOrFullLTOPhase Phase) {
 static cl::opt<bool> EnableNewInsertWaitcnts(
     "enable-new-insertwaitcnts", cl::Hidden,
     cl::desc("Run AMDGPUNewInsertWaitcnts instead of SIInsertWaitcnts"),
-    cl::init(false));
+    cl::init(true));
 
 static cl::opt<bool>
 EnableEarlyIfConversion("amdgpu-early-ifcvt", cl::Hidden,

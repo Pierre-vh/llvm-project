@@ -66,12 +66,20 @@
 ///     - Add a "Context" object that needs to be overriden by the client.
 ///       - Unique the (MI, Kind, RU) pair into a single pointer
 ///       - Holds the InstCounterInfo
-///     - Add query to get wait for last (RU, Kind) (or fold into current query)
+///       - Allows "record" to only need the MI.
+///       - Add query to get wait for last (RU, Kind) (or fold into current
+///       query)
+///       - Add timeline iterator to iterate most recent records that touch
+///        a RU and/or a Kind; allows looking at divergent code.
+
+/// Then one of:
 ///     - Make timeline iteration only look at unique insts
 ///       (+ rename unique to something like "preserves identity", maybe part
 ///       of a "policy" thing).
-///     - Add timeline iterator to iterate most recent records that touch
-///       a RU and/or a Kind; allows looking at divergent code.
+///     - Shift to fully keyed tracker, so that the Kind/RU are just part of a
+///       payload of keys on each record. Leans things out a bit I think, but
+///       slightly more complex. Check state of code once all previous fixes are
+///       done first.
 /// Other thoughts
 ///   - Consider only putting the the (RU, Kind) thing into the cache, and
 ///     promote the cache to being an actual storage place? That'd simplify some
