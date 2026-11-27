@@ -124,6 +124,50 @@ bool isEndPgm(const MachineInstr &MI) {
          MI.getOpcode() == AMDGPU::S_ENDPGM_SAVED;
 }
 
+Waitcnt mergeVaVdst(Waitcnt W) {
+  const unsigned VaVdst = std::min(W.get(VA_VDST_RD), W.get(VA_VDST_WR));
+  W.set(VA_VDST_RD, VaVdst);
+  W.set(VA_VDST_WR, VaVdst);
+  return W;
+}
+
+bool isVmemAccess(const SIInstrInfo &TII, const MachineInstr &MI) {
+  return (TII.isFLAT(MI) && TII.mayAccessVMEMThroughFlat(MI)) ||
+         (TII.isVMEM(MI) && !getMUBUFIsBufferInv(MI.getOpcode()));
+}
+
+bool removeRedundantSoftXcnts(MachineBasicBlock &MBB, const SIInstrInfo &TII,
+                              bool IsTgSplit) {
+  if (MBB.size() <= 1)
+    return false;
+
+  bool Modified = false;
+  // The last atomic RMW with a soft xcnt right before it, in the current
+  // sequence.
+  MachineInstr *LastAtomicWithSoftXcnt = nullptr;
+
+  for (MachineInstr &MI : drop_begin(MBB)) {
+    // A non-LDS access that only loads or only stores ends the sequence.
+    bool IsLDS = TII.isDS(MI) ||
+                 (TII.isFLAT(MI) && TII.mayAccessLDSThroughFlat(MI, IsTgSplit));
+    if (!IsLDS && (MI.mayLoad() ^ MI.mayStore()))
+      LastAtomicWithSoftXcnt = nullptr;
+
+    bool IsAtomicRMW =
+        SIInstrFlags::isMaybeAtomic(MI) && MI.mayLoad() && MI.mayStore();
+    MachineInstr &PrevMI = *MI.getPrevNode();
+    if (PrevMI.getOpcode() != AMDGPU::S_WAIT_XCNT_soft || !IsAtomicRMW)
+      continue;
+
+    if (LastAtomicWithSoftXcnt) {
+      PrevMI.eraseFromParent();
+      Modified = true;
+    }
+    LastAtomicWithSoftXcnt = &MI;
+  }
+  return Modified;
+}
+
 bool isNextNonMetaEndpgm(MachineBasicBlock &MBB,
                          MachineBasicBlock::instr_iterator It) {
   MachineFunction::iterator BlockIt = MBB.getIterator();

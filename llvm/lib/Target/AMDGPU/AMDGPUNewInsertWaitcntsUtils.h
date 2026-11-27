@@ -73,6 +73,20 @@ getPrecedingWaitsBegin(MachineBasicBlock &MBB,
 /// \returns true if \p MI is S_ENDPGM or S_ENDPGM_SAVED.
 bool isEndPgm(const MachineInstr &MI);
 
+/// \returns \p W with both VA_VDST_RD and VA_VDST_WR set to the stricter of
+/// the two.
+Waitcnt mergeVaVdst(Waitcnt W);
+
+/// \returns true if \p MI accesses VMEM
+bool isVmemAccess(const SIInstrInfo &TII, const MachineInstr &MI);
+
+/// Erases the soft S_WAIT_XCNT right before an atomic RMW in \p MBB if an
+/// earlier atomic RMW of the same sequence already has one.
+/// \param IsTgSplit whether threadgroup split mode is enabled.
+/// \returns true if \p MBB changed.
+bool removeRedundantSoftXcnts(MachineBasicBlock &MBB, const SIInstrInfo &TII,
+                              bool IsTgSplit);
+
 /// \returns true if the first non-meta instruction at or after \p It is
 /// S_ENDPGM, continuing into the next blocks in layout order when the end of
 /// \p MBB is reached.

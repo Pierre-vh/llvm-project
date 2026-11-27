@@ -78,13 +78,11 @@ static unsigned getGFX12WaitInstr(InstCounterType T) {
 
 /// \returns \p Enc, an S_WAITCNT_DEPCTR immediate, with its VA_VDST and
 /// VM_VSRC fields set to the waits of \p W. Its other fields are unchanged.
-/// VA_VDST_RD and VA_VDST_WR share the VA_VDST field, which gets the stricter
-/// of the two (SIW:2152-2156). A field without a wait is set to its maximum,
-/// i.e. no wait.
+/// VA_VDST_RD and VA_VDST_WR share the VA_VDST field (see mergeVaVdst). A
+/// field without a wait is set to its maximum, i.e. no wait.
 static unsigned encodeDepCtrWaits(unsigned Enc, const Waitcnt &W) {
   Enc = DepCtr::encodeFieldVmVsrc(Enc, W.get(VM_VSRC));
-  return DepCtr::encodeFieldVaVdst(
-      Enc, std::min(W.get(VA_VDST_RD), W.get(VA_VDST_WR)));
+  return DepCtr::encodeFieldVaVdst(Enc, mergeVaVdst(W).get(VA_VDST_RD));
 }
 
 /// \returns the simm16 immediate of the wait instruction \p MI.

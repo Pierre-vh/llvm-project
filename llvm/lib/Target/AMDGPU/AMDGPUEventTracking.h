@@ -346,6 +346,11 @@ public:
   /// \returns the set of pending HWEvents for \p T.
   HWEvents getPendingEvents(InstCounterType T) const;
 
+  /// \returns true if \p T may have events in flight
+  bool hasPending(InstCounterType T) const {
+    return getPendingEvents(T).any() || isIndeterminate(T);
+  }
+
   /// \returns true if nothing is in flight: every tracked counter has an empty
   /// timeline, a zero count and is not indeterminate.
   bool empty() const;

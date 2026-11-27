@@ -166,10 +166,32 @@ private:
   /// \param MI a MachineInstr, or nullptr to indicate the end of the MBB.
   /// \param Preceding Waits that precede \p MI
   /// \param ExtraWait Extra wait to take into account.
+  /// \param[out] ApplyOnly If not null, set to the waits that must be applied
+  /// to \p S but not emitted (see the X_CNT handling of VMEM accesses).
   /// \returns everything to wait for before \p MI; this also includes
   /// \ref getWaitsRequiredBy
   Waitcnt getWaitsBefore(const State &S, const MachineInstr *MI,
-                         const PrecedingWaits &Preceding, Waitcnt ExtraWait);
+                         const PrecedingWaits &Preceding, Waitcnt ExtraWait,
+                         Waitcnt *ApplyOnly = nullptr);
+
+  /// Removes from \p Update the X_CNT and VM_VSRC waits implied by other waits
+  /// of \p Check (which includes \p Update). All waits of \p Check are
+  /// performed before the same instruction.
+  void removeImpliedWaits(const State &S, const Waitcnt &Check,
+                          Waitcnt &Update) const;
+
+  /// \returns the X_CNT wait implied by the waits of \p W in \p S, or ~0u.
+  unsigned getImpliedXcnt(const State &S, const Waitcnt &W) const;
+
+  /// \returns the VM_VSRC wait implied by the waits of \p W in \p S, or ~0u.
+  unsigned getImpliedVmVsrc(const State &S, const Waitcnt &W) const;
+
+  /// Removes from \p Dep, the waits \p MI's dependencies require, the ones the
+  /// hardware resolves for \p MI. Waits already in the code are not affected.
+  /// \param[out] ApplyOnly If not null, set to the waits removed from \p Dep
+  /// that must still be applied to the state.
+  void removeWaitsResolvedByHardware(const MachineInstr &MI, Waitcnt &Dep,
+                                     Waitcnt *ApplyOnly) const;
 
   /// \param S the current State of a MBB.
   /// \param MI a MachineInstr
@@ -200,7 +222,7 @@ private:
   /// \returns \p W without the waits that can never block given \p S.
   Waitcnt removeNoOpWaits(const State &S, Waitcnt W) const;
 
-  /// Simplifies the soft wait \p W in \p S. No-op at -O0.
+  /// Simplifies the soft wait \p W in \p S. Must not be used at -O0.
   Waitcnt simplifySoftWait(const State &S, Waitcnt W) const;
 
   /// \returns \p W without its LOAD_CNT wait if only cache invalidates are
@@ -210,11 +232,6 @@ private:
   /// Applies the wait \p W to \p S. Non-zero waits on out-of-order counters
   /// are ignored. The only caller of EventTracker::drain.
   void applyWait(State &S, const Waitcnt &W);
-
-  /// Applies to X_CNT the side effects of a wait for \p Val on \p T that was
-  /// just applied: SMEM and VMEM address translations complete before the
-  /// SMEM and VMEM accesses themselves (SIW:1527-1539).
-  void applyImpliedXcntWait(State &S, InstCounterType T, unsigned Val);
 
   /// Removes from \p S the SCC writes of the S_BARRIER_SIGNAL_ISFIRST_IMM
   /// instructions on the same barrier as the S_BARRIER_WAIT \p MI, which waits
@@ -468,30 +485,136 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsAtEnd(
 Waitcnt AMDGPUNewInsertWaitcnts::getWaitsBefore(const State &S,
                                                 const MachineInstr *MI,
                                                 const PrecedingWaits &Preceding,
-                                                Waitcnt ExtraWait) {
-  Waitcnt W = Preceding.CombinedWaits;
+                                                Waitcnt ExtraWait,
+                                                Waitcnt *ApplyOnly) {
+  // The waits are kept in two parts until the end:
+  //  - Kept: hard waits already in the code, and soft ones at -O0 (SIW:1677).
+  //    Never simplified.
+  //  - Rest: soft waits already in the code, ExtraWait, and the waits MI's
+  //    dependencies require.
+  Waitcnt Kept = Preceding.CombinedWaits;
+  Waitcnt Rest = ExtraWait;
 
   for (const Waitcnt &Soft : Preceding.SoftWaits) {
-    W = W.combined(simplifySoftWait(S, Soft));
+    if (OptNone)
+      Kept = Kept.combined(Soft);
+    else
+      Rest = Rest.combined(simplifySoftWait(S, Soft));
   }
 
   if (Preceding.SeenLDSDirectWait) {
-    waitForMatchingRecords(W, S, LOAD_CNT, [&](const auto &R) {
+    waitForMatchingRecords(Rest, S, LOAD_CNT, [&](const auto &R) {
       return TII.isNonAsyncLdsDmaWrite(*R.getMI());
     });
   }
 
   // TODO: WAIT_ASYNCMARK in the preceding waits (App. B).
 
-  W = W.combined(ExtraWait);
-  if (MI)
-    W = W.combined(getWaitsRequiredBy(S, *MI));
+  Waitcnt Dep;
+  if (MI) {
+    Dep = getWaitsRequiredBy(S, *MI);
+    removeWaitsResolvedByHardware(*MI, Dep, ApplyOnly);
+  }
 
-  return W;
+  Rest = Rest.combined(Dep);
+  removeImpliedWaits(S, Kept.combined(Rest), Rest);
+  return Kept.combined(Rest);
+}
+
+void AMDGPUNewInsertWaitcnts::removeWaitsResolvedByHardware(
+    const MachineInstr &MI, Waitcnt &Dep, Waitcnt *ApplyOnly) const {
+  // In expert scheduling mode, the hardware handles VALU->VGPR->VALU hazards:
+  // a VALU doesn't need to wait on VA_VDST (SIW:2569-2576).
+  if (SIInstrInfo::isVALU(MI, /*AllowLDSDMA=*/false)) {
+    Dep.clear(VA_VDST_RD);
+    Dep.clear(VA_VDST_WR);
+  }
+
+  // VMEM address translations happen in order, so a VMEM access doesn't need
+  // to wait on X_CNT for its own dependencies: its translation, and thus its
+  // register writes, come after those of every older VMEM (SIW:2578-2584). The
+  // wait is still applied to the state, like in the old pass.
+  //
+  // FIXME: Applying the wait to the state may be unsafe and must be
+  // reevaluated. It covers MI's own WAR, but not a later def of an older
+  // VMEM's address register: that translation may still be in flight.
+  if (Dep.get(X_CNT) != ~0u && isVmemAccess(TII, MI)) {
+    if (ApplyOnly)
+      ApplyOnly->set(X_CNT, Dep.get(X_CNT));
+    Dep.clear(X_CNT);
+  }
+}
+
+void AMDGPUNewInsertWaitcnts::removeImpliedWaits(const State &S,
+                                                 const Waitcnt &Check,
+                                                 Waitcnt &Update) const {
+  unsigned XCnt = Update.get(X_CNT);
+  if (XCnt != ~0u && XCnt >= getImpliedXcnt(S, Check))
+    Update.clear(X_CNT);
+
+  unsigned VmVsrc = Update.get(VM_VSRC);
+  if (VmVsrc != ~0u && VmVsrc >= getImpliedVmVsrc(S, Check))
+    Update.clear(VM_VSRC);
+}
+
+unsigned AMDGPUNewInsertWaitcnts::getImpliedVmVsrc(const State &S,
+                                                   const Waitcnt &W) const {
+  static constexpr InstCounterType VmemCounters[] = {
+      LOAD_CNT, STORE_CNT, SAMPLE_CNT, BVH_CNT, DS_CNT, ASYNC_CNT};
+
+  if (!IsExpertMode)
+    return ~0u;
+
+  SmallVector<InstCounterType, 16> Vmem, PendingVmem;
+  for (const AMDGPUInstCounter &IC : InstCounters) {
+    const InstCounterType T = IC.getType();
+    if (!is_contained(VmemCounters, T))
+      continue;
+    Vmem.push_back(T);
+    if (S.ET.hasPending(T))
+      PendingVmem.push_back(T);
+  }
+  // Events pending on two counters can't both be implied by one of them.
+  if (PendingVmem.size() > 1)
+    return ~0u;
+
+  unsigned Implied = ~0u;
+  for (InstCounterType T : PendingVmem.empty() ? Vmem : PendingVmem) {
+    const unsigned Val = W.get(T);
+    if (Val == 0 || !isOutOfOrder(S, T))
+      Implied = std::min(Implied, Val);
+  }
+  return Implied;
+}
+
+unsigned AMDGPUNewInsertWaitcnts::getImpliedXcnt(const State &S,
+                                                 const Waitcnt &W) const {
+  if (!ST.hasWaitXcnt())
+    return ~0u;
+
+  // X_CNT never has both groups pending (see walkBlock), so the group below is
+  // the only one pending.
+  const HWEvents XcntEvents = S.ET.getPendingEvents(X_CNT);
+
+  // SMEM can complete out of order, so only a KM_CNT wait for 0 implies that
+  // every SMEM translation has completed.
+  if (W.get(KM_CNT) == 0 && XcntEvents.contains(HWEvents::SMEM_GROUP))
+    return 0;
+
+  // With only VMEM loads pending, X_CNT is decremented no later than LOAD_CNT.
+  // Stores are not waited for, so they prevent this.
+  if (XcntEvents.contains(HWEvents::VMEM_GROUP) && !S.ET.hasPending(STORE_CNT))
+    return W.get(LOAD_CNT);
+
+  return ~0u;
 }
 
 Waitcnt AMDGPUNewInsertWaitcnts::getWaitsRequiredBy(const State &S,
                                                     const MachineInstr &MI) {
+  static constexpr HWEvents ExpCntDrainEvents =
+      HWEvents::EXP_GPR_LOCK | HWEvents::EXP_PARAM_ACCESS |
+      HWEvents::EXP_POS_ACCESS | HWEvents::GDS_GPR_LOCK;
+
   Waitcnt W;
 
   assert(SmemCounter && "no counter tracks SMEM");
@@ -543,9 +666,6 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsRequiredBy(const State &S,
 
   // On EXEC write, we must drain pending exports and resource locks.
   if (MI.modifiesRegister(AMDGPU::EXEC, &TRI)) {
-    static constexpr HWEvents ExpCntDrainEvents =
-        HWEvents::EXP_GPR_LOCK | HWEvents::EXP_PARAM_ACCESS |
-        HWEvents::EXP_POS_ACCESS | HWEvents::GDS_GPR_LOCK;
     if (S.ET.getPendingEvents(EXP_CNT) & ExpCntDrainEvents)
       W.add(EXP_CNT, 0);
   }
@@ -721,6 +841,9 @@ bool AMDGPUNewInsertWaitcnts::hasMemDependencyOn(const DependencyQuery &Q,
 
 bool AMDGPUNewInsertWaitcnts::isOutOfOrder(const State &S,
                                            InstCounterType T) const {
+  static constexpr HWEvents ExtendedImageEvents =
+      HWEvents::VMEM_SAMPLER_READ_ACCESS | HWEvents::VMEM_BVH_READ_ACCESS;
+
   // Port of counterOutOfOrder (SIW:1568-1605). The pending events of T are the
   // kinds of the records in T's timeline.
   HWEvents Events = S.ET.getPendingEvents(T);
@@ -743,8 +866,6 @@ bool AMDGPUNewInsertWaitcnts::isOutOfOrder(const State &S,
 
     // Without extended counters, sampler/BVH reads are equivalent to
     // VMEM_READ_ACCESS.
-    constexpr HWEvents ExtendedImageEvents =
-        HWEvents::VMEM_SAMPLER_READ_ACCESS | HWEvents::VMEM_BVH_READ_ACCESS;
     if (!ST.hasExtendedWaitCounts() && (Events & ExtendedImageEvents).any()) {
       Events -= ExtendedImageEvents;
       Events |= HWEvents::VMEM_READ_ACCESS;
@@ -762,8 +883,7 @@ Waitcnt AMDGPUNewInsertWaitcnts::removeNoOpWaits(const State &S,
   // At most count(T) events are in flight on every path, so a wait for
   // N >= count(T) can never block.
   //
-  // TODO(gfx12+): XCNT and VM_VSRC have extra rules (simplifyXcnt,
-  // simplifyVmVsrc). The plain count test is still sound for them.
+  // X_CNT and VM_VSRC have extra rules, see removeImpliedWaits.
   for (const AMDGPUInstCounter &IC : InstCounters) {
     InstCounterType T = IC.getType();
     unsigned Val = W.get(T);
@@ -778,10 +898,7 @@ Waitcnt AMDGPUNewInsertWaitcnts::removeNoOpWaits(const State &S,
 
 Waitcnt AMDGPUNewInsertWaitcnts::simplifySoftWait(const State &S,
                                                   Waitcnt W) const {
-  // Soft waits are kept as-is at -O0 (SIW:1677).
-  if (OptNone)
-    return W;
-
+  assert(!OptNone && "soft waits are kept as-is at -O0");
   W = removeNoOpWaits(S, W);
   // On GFX12+, we must preserve the waits after cache inv/wbs for correctness.
   if (!ST.hasExtendedWaitCounts())
@@ -791,6 +908,9 @@ Waitcnt AMDGPUNewInsertWaitcnts::simplifySoftWait(const State &S,
 
 Waitcnt AMDGPUNewInsertWaitcnts::removeVmemInvOnlyWait(const State &S,
                                                        Waitcnt W) const {
+  static constexpr HWEvents VmemStoreEvents =
+      HWEvents::VMEM_WRITE_ACCESS | HWEvents::SCRATCH_WRITE_ACCESS;
+
   // FIXME: Potential bug inherited from the old pass. On targets without
   // vscnt, stores are counted on LOAD_CNT, but they are masked out below, so a
   // soft vmcnt wait is dropped even when stores are still in flight, e.g.
@@ -800,16 +920,18 @@ Waitcnt AMDGPUNewInsertWaitcnts::removeVmemInvOnlyWait(const State &S,
   //
   // GLOBAL_INV/BUFFER_INV increment LOAD_CNT but write no VGPRs: a wait that
   // only drains them can be dropped (simplifyVmemInvOnlyWait, SIW:566-573).
-  const HWEvents StoreEvents =
-      HWEvents::VMEM_WRITE_ACCESS | HWEvents::SCRATCH_WRITE_ACCESS;
-  if ((S.ET.getPendingEvents(LOAD_CNT) - StoreEvents) ==
+  if ((S.ET.getPendingEvents(LOAD_CNT) - VmemStoreEvents) ==
       HWEvents::VMEM_INV_ACCESS)
     W.set(LOAD_CNT, ~0u);
 
   return W;
 }
 
-void AMDGPUNewInsertWaitcnts::applyWait(State &S, const Waitcnt &W) {
+void AMDGPUNewInsertWaitcnts::applyWait(State &S, const Waitcnt &WaitIn) {
+  const Waitcnt W = IsExpertMode ? mergeVaVdst(WaitIn) : WaitIn;
+
+  // The waits that were actually performed.
+  Waitcnt Applied;
   for (const AMDGPUInstCounter &IC : InstCounters) {
     InstCounterType T = IC.getType();
     unsigned Val = W.get(T);
@@ -818,33 +940,14 @@ void AMDGPUNewInsertWaitcnts::applyWait(State &S, const Waitcnt &W) {
     if (Val != 0 && isOutOfOrder(S, T))
       continue;
     S.ET.drain(T, Val);
-    applyImpliedXcntWait(S, T, Val);
+    Applied.set(T, Val);
   }
+
+  // Waits on other counters may also complete address translations. Checked
+  // after the drains: completed stores have completed their translations too.
+  if (unsigned Xcnt = getImpliedXcnt(S, Applied); Xcnt != ~0u)
+    S.ET.drain(X_CNT, Xcnt);
   // TODO: ASYNCMARK state update (App. B).
-}
-
-void AMDGPUNewInsertWaitcnts::applyImpliedXcntWait(State &S, InstCounterType T,
-                                                   unsigned Val) {
-  if (!ST.hasWaitXcnt())
-    return;
-
-  // X_CNT never has both groups pending (see walkBlock), so the group below is
-  // the only one pending and the whole counter can be drained.
-  const HWEvents XcntEvents = S.ET.getPendingEvents(X_CNT);
-
-  // KM_CNT == 0: every SMEM has completed, and so have their translations.
-  if (T == KM_CNT && Val == 0 && XcntEvents.contains(HWEvents::SMEM_GROUP)) {
-    S.ET.drain(X_CNT, 0);
-    return;
-  }
-
-  // LOAD_CNT == Val with no store pending: at most Val VMEM accesses, and thus
-  // VMEM translations, are outstanding.
-  const bool StoresPending =
-      S.ET.getPendingEvents(STORE_CNT).any() || S.ET.isIndeterminate(STORE_CNT);
-  if (T == LOAD_CNT && XcntEvents.contains(HWEvents::VMEM_GROUP) &&
-      !StoresPending)
-    S.ET.drain(X_CNT, Val);
 }
 
 void AMDGPUNewInsertWaitcnts::clearBarrierSCCWrites(State &S,
@@ -1085,7 +1188,7 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
   //  - X_CNT events only exist with XNACK enabled (see getEventsFor), and then
   //    every branch drains X_CNT (SIInstrInfo::isXcntDrain). So at a join, only
   //    the predecessor that falls through can have translations pending.
-  // applyImpliedXcntWait and recordEvents rely on this to drain X_CNT entirely.
+  // getImpliedXcnt and recordEvents rely on this to drain X_CNT entirely.
   assert((!ST.hasWaitXcnt() ||
           !(S.ET.getPendingEvents(X_CNT).contains(HWEvents::SMEM_GROUP) &&
             S.ET.getPendingEvents(X_CNT).contains(HWEvents::VMEM_GROUP))) &&
@@ -1146,13 +1249,14 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
 
     // Check the instruction dependencies and add necessary waitcnts
     // before it.
-    Waitcnt W = getWaitsBefore(S, &MI, Preceding, Extra);
+    Waitcnt ApplyOnly;
+    Waitcnt W = getWaitsBefore(S, &MI, Preceding, Extra, &ApplyOnly);
 
     // From here on now, we'll change the TL by applying waits and adding new
     // events. Disable the PerInstCache so it cannot go stale.
     PerInstCache.reset();
 
-    applyWait(S, W);
+    applyWait(S, W.combined(ApplyOnly));
     Sol[MBB].Before[&MI] = W;
 
     // A forced drain must leave nothing in flight, e.g. if getAllZeroWaitcnt
@@ -1203,7 +1307,8 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
                              isNextNonMetaEndpgm(MBB, MBB.instr_end());
   }
 
-  // Before leaving the block, perform compaction to reduce the amount of state we hold.
+  // Before leaving the block, perform compaction to reduce the amount of state
+  // we hold.
   S.ET.doCompaction();
 }
 
@@ -1358,10 +1463,17 @@ bool AMDGPUNewInsertWaitcnts::insertVGPRDeallocs(const Solution &Sol) {
 }
 
 bool AMDGPUNewInsertWaitcnts::run() {
-  Solution Sol;
+  bool Modified = false;
 
+  // A MIR-only cleanup, done once before the analysis
+  if (ST.hasWaitXcnt() && ST.isXNACKEnabled()) {
+    for (MachineBasicBlock *MBB : RPO)
+      Modified |= removeRedundantSoftXcnts(*MBB, TII, IsTgSplit);
+  }
+
+  Solution Sol;
   solve(Sol);
-  bool Modified = apply(Sol);
+  Modified |= apply(Sol);
   if (Opts.Verify)
     verify();
 
