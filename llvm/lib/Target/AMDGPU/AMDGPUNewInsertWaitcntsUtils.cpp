@@ -956,14 +956,12 @@ static void setSchedulingMode(MachineBasicBlock &MBB,
 
 bool insertExpertSchedulingModeChanges(MachineFunction &MF,
                                        const SIInstrInfo &TII,
-                                       const Solution &Sol) {
+                                       const WaitcntRPOInfo &RPO) {
   // Collect first: the insertions after calls would otherwise be visited.
   SmallVector<MachineInstr *, 8> Calls;
   SmallVector<MachineInstr *, 4> Returns;
-  for (MachineBasicBlock &MBB : MF) {
-    if (!Sol.lookup(MBB))
-      continue;
-    for (MachineInstr &MI : MBB.instrs()) {
+  for (MachineBasicBlock *MBB : RPO) {
+    for (MachineInstr &MI : MBB->instrs()) {
       // Same order of checks as the old pass: calls first (SIW:2393-2397).
       if (MI.isCall())
         Calls.push_back(&MI);

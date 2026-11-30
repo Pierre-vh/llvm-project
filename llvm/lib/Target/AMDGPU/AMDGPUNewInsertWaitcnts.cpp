@@ -114,7 +114,7 @@ public:
   bool run();
 
 private:
-  /// Releases the VGPRs before the S_ENDPGM recorded in \p Sol, if the
+  /// Releases the VGPRs before the S_ENDPGM wait points of \p Sol, if the
   /// function wants it (see \ref getVGPRDeallocMode).
   /// \returns true if the MIR changed.
   bool insertVGPRDeallocs(const Solution &Sol);
@@ -132,12 +132,12 @@ private:
 
   /// Walks \p MBB from its in-state (rebuilt from \p Preds, the out-states
   /// of its predecessors) and leaves its out-state in \p S. Blocks in
-  /// \p ForceDrain are fully drained before their terminator. Decisions are
-  /// recorded in \p Sol.
+  /// \p ForceDrain are fully drained before their terminator. The wait points
+  /// of \p MBB are appended to \p BS.
   void walkBlock(MachineBasicBlock &MBB, State &S,
                  ArrayRef<const EventTracker *> Preds,
                  const DenseSet<const MachineBasicBlock *> &ForceDrain,
-                 Solution &Sol);
+                 Solution::BasicBlockSolution &BS);
 
   /// Counters to drain at the end of a loop preheader.
   struct PreheaderFlush {
@@ -385,9 +385,10 @@ void AMDGPUNewInsertWaitcnts::solve(Solution &Sol) {
       Preds.push_back(P == MBB ? &Old.ET : &OutStates.at(P).ET);
 
     // The last visit always wins, so preemptively clear the solution.
-    Sol.forget(*MBB);
+    Solution::BasicBlockSolution &BS = Sol[*MBB];
+    BS.clear();
 
-    walkBlock(*MBB, New, Preds, ForceDrain, Sol);
+    walkBlock(*MBB, New, Preds, ForceDrain, BS);
 
     if (IsRetreating) {
       for (const AMDGPUInstCounter &IC : InstCounters) {
@@ -1271,7 +1272,8 @@ unsigned AMDGPUNewInsertWaitcnts::waitFor(const State &S, InstCounterType T,
 
 void AMDGPUNewInsertWaitcnts::walkBlock(
     MachineBasicBlock &MBB, State &S, ArrayRef<const EventTracker *> Preds,
-    const DenseSet<const MachineBasicBlock *> &ForceDrain, Solution &Sol) {
+    const DenseSet<const MachineBasicBlock *> &ForceDrain,
+    Solution::BasicBlockSolution &BS) {
   S.ET.enterBlock(Preds);
 
   // X_CNT never has both SMEM and VMEM translations pending:
@@ -1316,18 +1318,21 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
     if (MI.getOpcode() == AMDGPU::S_BARRIER_WAIT)
       clearBarrierSCCWrites(S, MI);
 
+    Solution::WaitPoint &WP = BS.emplace_back();
+    WP.MI = &MI;
+
     // The first part of the loop computes dependencies without changing the TL.
     // Enable the per-inst cache.
     PerInstCache.emplace();
 
     // PWA contains the waits carried from the previous MI we visited. Think of
-    // it as a "wait-after", but instead of adding a new DenseMap in the
-    // Solution for that, we just carry it and add it to the "wait-before" of
-    // the next instruction (or the block end wait).
+    // it as a "wait-after", but instead of adding a new kind of wait point for
+    // that, we just carry it and add it to the "wait-before" of the next
+    // instruction (or the block end wait).
     Waitcnt Extra = PWA.W;
     if (NeedsEntryWait) {
       Extra = Extra.combined(getEntryWait());
-      Sol[MBB].EntryWaitBefore = &MI;
+      WP.IsEntryWait = true;
       NeedsEntryWait = false;
     }
 
@@ -1338,7 +1343,7 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
 
     // Handle VGPR deallocation before S_ENDPGM.
     if (isEndPgm(MI))
-      Sol[MBB].EndPgmSafeToMessage[&MI] = isSafeToDeallocVGPRs(S, PWA.W);
+      WP.SafeToDeallocVGPRs = isSafeToDeallocVGPRs(S, PWA.W);
 
     // Check the instruction dependencies and add necessary waitcnts
     // before it.
@@ -1350,7 +1355,7 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
     PerInstCache.reset();
 
     applyWait(S, W.combined(ApplyOnly));
-    Sol[MBB].Before[&MI] = W;
+    WP.W = W;
 
     // A forced drain must leave nothing in flight, e.g. if getAllZeroWaitcnt
     // misses a counter. Checked before the terminator records its own events.
@@ -1362,7 +1367,7 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
     // S_ENDPGM.
     if (PWA.AlwaysGDS && PWA.W.hasWait() &&
         isNextNonMetaEndpgm(MBB, MI.getIterator()))
-      Sol[MBB].NopAfterWait.insert(&MI);
+      WP.NopAfterWait = true;
 
     // Once we are done checking what needs to be waited on before the
     // instruction, record the instruction itself.
@@ -1370,7 +1375,7 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
 
     // Checking for VCCZ-related workaround must be done at the very end.
     if (VCCZ.visit(MI, hasPendingSMEM(S)))
-      Sol[MBB].RecomputeVCCZBefore.insert(&MI);
+      WP.RecomputeVCCZ = true;
 
     Preceding = {};
     PWA = {removeNoOpWaits(S, getWaitsForcedAfter(MI)),
@@ -1395,10 +1400,11 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
     assert((!ForceDrain.contains(&MBB) || S.ET.empty()) &&
            "forced drain left events in flight");
 
-    Sol[MBB].AtEnd = W;
-    Sol[MBB].NopAfterAtEnd = PWA.AlwaysGDS && PWA.W.hasWait() &&
-                             isNextNonMetaEndpgm(MBB, MBB.instr_end());
-    Sol[MBB].EntryWaitAtEnd = NeedsEntryWait;
+    Solution::WaitPoint &WP = BS.emplace_back();
+    WP.W = W;
+    WP.NopAfterWait = PWA.AlwaysGDS && PWA.W.hasWait() &&
+                      isNextNonMetaEndpgm(MBB, MBB.instr_end());
+    WP.IsEntryWait = NeedsEntryWait;
   }
 
   // Before leaving the block, perform compaction to reduce the amount of state
@@ -1448,47 +1454,47 @@ bool AMDGPUNewInsertWaitcnts::apply(const Solution &Sol) {
   WaitcntRewriter Rewriter(ST, InstCounters, IsExpertMode);
   bool Modified = false;
 
-  const auto Rewrite = [&](MachineBasicBlock &MBB,
-                           MachineBasicBlock::instr_iterator It, Waitcnt W,
-                           bool NopAfter, const DebugLoc &DL) {
-    Modified |= Rewriter.rewrite(MBB, It, W, NopAfter, DL);
-#ifndef NDEBUG
-    checkRewrite(Rewriter, MBB, It, W, NopAfter);
-#endif
-  };
-
   // Program order, for deterministic MIR mutation and debug output. Blocks
-  // without a solution are unreachable and left alone, like the old pass.
+  // without a solution are unreachable and left alone.
   for (MachineBasicBlock &MBB : MF) {
     const Solution::BasicBlockSolution *BS = Sol.lookup(MBB);
     if (!BS)
       continue;
 
-    // Rewriting only touches the preceding waits of MI and inserts before MI,
-    // so the iteration is not invalidated.
-    for (MachineInstr &MI : make_early_inc_range(MBB.instrs())) {
-      auto It = BS->Before.find(&MI);
-      if (It != BS->Before.end()) {
-        const DebugLoc DL = BS->EntryWaitBefore == &MI
-                                ? DebugLoc()
-                                : MBB.findDebugLoc(MI.getIterator());
-        Rewrite(MBB, MI.getIterator(), It->second,
-                BS->NopAfterWait.contains(&MI), DL);
-      }
+    const auto Rewrite = [&](MachineBasicBlock::instr_iterator It,
+                             const Solution::WaitPoint &WP) {
+      assert((WP.MI || !WP.RecomputeVCCZ) && "vccz recompute at block end");
+      assert((!WP.IsEntryWait ||
+              (MBB.isEntryBlock() && &WP == &BS->front())) &&
+             "entry wait not on the first point of the entry block");
+      assert((!WP.SafeToDeallocVGPRs || (WP.MI && isEndPgm(*WP.MI))) &&
+             "VGPR dealloc info on a non-S_ENDPGM point");
 
-      // After the rewrite, so the recompute lands between the waits and MI
-      // like in the old pass (waits are inserted first, vccz recompute second).
-      if (BS->RecomputeVCCZBefore.contains(&MI)) {
-        emitVCCZRecompute(MBB, MI.getIterator(), ST, TII, TRI);
+      const DebugLoc DL = WP.IsEntryWait ? DebugLoc() : MBB.findDebugLoc(It);
+      Modified |= Rewriter.rewrite(MBB, It, WP.W, WP.NopAfterWait, DL);
+#ifndef NDEBUG
+      checkRewrite(Rewriter, MBB, It, WP.W, WP.NopAfterWait);
+#endif
+
+      // After the rewrite, so the recompute lands between the waits and MI.
+      if (WP.RecomputeVCCZ) {
+        emitVCCZRecompute(MBB, It, ST, TII, TRI);
         Modified = true;
       }
+    };
+
+    // Rewriting only touches the preceding waits of MI and inserts before MI,
+    // so the iteration is not invalidated. The instructions it inserts or
+    // erases are never wait points, so matching by pointer skips them.
+    ArrayRef<Solution::WaitPoint> Pending = *BS;
+    for (MachineInstr &MI : make_early_inc_range(MBB.instrs())) {
+      if (Pending.empty() || Pending.front().MI != &MI)
+        continue;
+      Rewrite(MI.getIterator(), Pending.consume_front());
     }
-    if (BS->AtEnd) {
-      const DebugLoc DL = BS->EntryWaitAtEnd
-                              ? DebugLoc()
-                              : MBB.findDebugLoc(MBB.instr_end());
-      Rewrite(MBB, MBB.instr_end(), *BS->AtEnd, BS->NopAfterAtEnd, DL);
-    }
+    if (!Pending.empty() && !Pending.front().MI)
+      Rewrite(MBB.instr_end(), Pending.consume_front());
+    assert(Pending.empty() && "wait points out of program order, or stale");
   }
 
   // Same order as the old pass (SIW:3640-3748): the cache flushes and the
@@ -1497,7 +1503,7 @@ bool AMDGPUNewInsertWaitcnts::apply(const Solution &Sol) {
   // mode change at the entry included.
   Modified |= insertScalarStoreCacheFlushes(MF, ST, TII);
   if (IsExpertMode)
-    Modified |= insertExpertSchedulingModeChanges(MF, TII, Sol);
+    Modified |= insertExpertSchedulingModeChanges(MF, TII, RPO);
   Modified |= insertVGPRDeallocs(Sol);
   if (MFI.isEntryFunction())
     Modified |= insertEntryFunctionPrologue(MF, ST, TII);
@@ -1565,11 +1571,11 @@ bool AMDGPUNewInsertWaitcnts::insertVGPRDeallocs(const Solution &Sol) {
   for (MachineBasicBlock &MBB : MF) {
     const Solution::BasicBlockSolution *BS = Sol.lookup(MBB);
     if (!BS)
-      continue; // unreachable, like the old pass
-    for (MachineInstr &MI : make_early_inc_range(MBB.instrs())) {
-      auto It = BS->EndPgmSafeToMessage.find(&MI);
-      if (It != BS->EndPgmSafeToMessage.end())
-        Modified |= emitVGPRDealloc(MI, Mode, It->second, ST, TII);
+      continue; // unreachable
+    for (const Solution::WaitPoint &WP : *BS) {
+      if (WP.MI && isEndPgm(*WP.MI))
+        Modified |=
+            emitVGPRDealloc(*WP.MI, Mode, WP.SafeToDeallocVGPRs, ST, TII);
     }
   }
   return Modified;

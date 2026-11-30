@@ -20,7 +20,6 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/MC/MCRegister.h"
 #include "llvm/Support/Allocator.h"
-#include <optional>
 
 namespace llvm {
 
@@ -345,99 +344,63 @@ bool emitVGPRDealloc(MachineInstr &EndPgm, VGPRDeallocMode Mode,
                      bool SafeToMessage, const GCNSubtarget &ST,
                      const SIInstrInfo &TII);
 
-/// Represents a solution found by the solver for a MachineFunction.
-/// The solver does not mutate the code at all, it creates these objects which
-/// are then applied to the code.
+/// The result of the solver: the wait points of every block it visited. The
+/// solver does not modify the code, it fills this object, which is then
+/// applied.
 class Solution {
 public:
-  struct BasicBlockSolution {
-    // Map of MachineInstr to the Waitcnts that must be inserted before them.
-    DenseMap<const MachineInstr *, Waitcnt> Before;
+  /// A point of a block where waits are emitted. A block has one before every
+  /// instruction that is neither a wait nor a meta instruction, and one at its
+  /// end if it has no terminator.
+  struct WaitPoint {
+    /// The instruction the waits go before, or nullptr for the end of the
+    /// block.
+    MachineInstr *MI = nullptr;
 
-    // Waitcnt to insert at the end of this MBB.
-    // Only necessary if this MBB has no terminator to which we can attach the
-    // waitcnt.
-    std::optional<Waitcnt> AtEnd;
+    /// The wait to emit. The wait instructions already preceding the point are
+    /// rewritten to match it exactly, so an empty W removes them.
+    Waitcnt W;
 
-    // S_ENDPGM instructions that need an `S_NOP 0` between the wait before
-    // them and themselves (forced wait after an always-GDS instruction).
-    DenseSet<const MachineInstr *> NopAfterWait;
+    /// Emit an `S_NOP 0` after the waits. Required between the forced wait
+    /// that follows an always-GDS instruction and S_ENDPGM.
+    bool NopAfterWait = false;
 
-    // Same as NopAfterWait, for AtEnd (S_ENDPGM in a later block).
-    bool NopAfterAtEnd = false;
+    /// W includes the function entry wait. The emitted waits get no DebugLoc,
+    /// so that they remain part of the prologue.
+    /// Only on the first point of the entry block.
+    bool IsEntryWait = false;
 
-    // Instruction whose wait includes the function entry wait, or nullptr.
-    // That wait is emitted without a DebugLoc, so it stays in the prologue
-    // (before prologue_end) like in the old pass.
-    const MachineInstr *EntryWaitBefore = nullptr;
+    /// Recompute vccz between the waits and MI (see VCCZRecomputeTracker).
+    /// Only on S_CBRANCH_VCCZ/VCCNZ.
+    bool RecomputeVCCZ = false;
 
-    // Same as EntryWaitBefore, for AtEnd.
-    bool EntryWaitAtEnd = false;
-
-    // Instructions (S_CBRANCH_VCCZ/VCCNZ) before which vccz must be recomputed
-    // (see VCCZRecomputeTracker). Emitted after the waits of the instruction,
-    // so that it ends up between the wait and the branch.
-    DenseSet<const MachineInstr *> RecomputeVCCZBefore;
-
-    // Every S_ENDPGM / S_ENDPGM_SAVED of the block, with whether sending the
-    // dealloc VGPRs message is safe at that point: stores are in flight (so
-    // there is something to overlap with) and none is a scratch store (the
-    // message releases the VGPRs the scratch store still reads).
-    DenseMap<const MachineInstr *, bool> EndPgmSafeToMessage;
-
-    bool operator==(const BasicBlockSolution &Other) const {
-      return Before == Other.Before && AtEnd == Other.AtEnd &&
-             NopAfterWait == Other.NopAfterWait &&
-             NopAfterAtEnd == Other.NopAfterAtEnd &&
-             EntryWaitBefore == Other.EntryWaitBefore &&
-             EntryWaitAtEnd == Other.EntryWaitAtEnd &&
-             RecomputeVCCZBefore == Other.RecomputeVCCZBefore &&
-             EndPgmSafeToMessage == Other.EndPgmSafeToMessage;
-    }
+    /// Sending the "dealloc VGPRs" message before MI is safe: stores are in
+    /// flight, and none is a scratch store.
+    /// Only on S_ENDPGM(_SAVED).
+    bool SafeToDeallocVGPRs = false;
   };
 
-  /// \returns the solution of \p MBB, or nullptr if \p MBB was never
+  /// The wait points of a block, in program order.
+  using BasicBlockSolution = SmallVector<WaitPoint, 0>;
+
+  /// \returns the wait points of \p MBB, or nullptr if \p MBB was never
   /// visited (unreachable).
   const BasicBlockSolution *lookup(const MachineBasicBlock &MBB) const {
-    auto It = Solutions.find(&MBB);
-    return It == Solutions.end() ? nullptr : &It->second;
+    auto It = Blocks.find(&MBB);
+    return It == Blocks.end() ? nullptr : &It->second;
   }
 
   BasicBlockSolution &operator[](const MachineBasicBlock &MBB) {
-    return Solutions[&MBB];
+    return Blocks[&MBB];
   }
 
-  auto begin() { return Solutions.begin(); }
-  auto begin() const { return Solutions.begin(); }
-
-  auto end() { return Solutions.end(); }
-  auto end() const { return Solutions.end(); }
-
-  /// Forget all about \p MBB: erase all entries that mention MBB.
-  void forget(const MachineBasicBlock &MBB) { Solutions.erase(&MBB); }
-
 private:
-  DenseMap<const MachineBasicBlock *, BasicBlockSolution> Solutions;
+  DenseMap<const MachineBasicBlock *, BasicBlockSolution> Blocks;
 };
 
 /// \returns true if \p MI returns from the function, i.e. everything but the
 /// stores must be resolved before it (SIW:2331-2334).
 bool isFunctionReturn(const MachineInstr &MI);
-
-/// Emits the scheduling mode changes of expert scheduling mode (SIW:3661-3680):
-/// SCHED_MODE is set to 2 (expert) at the entry of \p MF, after the leading
-/// meta instructions, and to 0 around every call and before every return (see
-/// \ref isFunctionReturn), so that calls between functions with different
-/// expert scheduling settings are possible.
-///
-/// This runs after the waits of \p Sol are emitted, so that the changes before
-/// a call or return land between its waits and itself, and the change at the
-/// entry lands before the entry waits. Only the blocks of \p Sol are visited:
-/// unreachable blocks are left alone, like in the old pass.
-/// \returns true if the MIR was modified.
-bool insertExpertSchedulingModeChanges(MachineFunction &MF,
-                                       const SIInstrInfo &TII,
-                                       const Solution &Sol);
 
 /// Emits the required prologue of the entry function \p MF, at the very start
 /// of its entry block, in this order (SIW:3715-3748):
@@ -483,6 +446,21 @@ private:
   DenseMap<const MachineBasicBlock *, unsigned> RPOIndexes;
   DenseSet<MachineBasicBlock *> RetreatingBlocks;
 };
+
+/// Emits the scheduling mode changes of expert scheduling mode (SIW:3661-3680):
+/// SCHED_MODE is set to 2 (expert) at the entry of \p MF, after the leading
+/// meta instructions, and to 0 around every call and before every return (see
+/// \ref isFunctionReturn), so that calls between functions with different
+/// expert scheduling settings are possible.
+///
+/// This runs after the waits are emitted, so that the changes before a call or
+/// return land between its waits and itself, and the change at the entry lands
+/// before the entry waits. Only the blocks of \p RPO (the reachable ones) are
+/// visited.
+/// \returns true if the MIR was modified.
+bool insertExpertSchedulingModeChanges(MachineFunction &MF,
+                                       const SIInstrInfo &TII,
+                                       const WaitcntRPOInfo &RPO);
 
 /// Using the information provided by WaitcntRPOInfo, this class implements a
 /// smart reverse post order worklist.
