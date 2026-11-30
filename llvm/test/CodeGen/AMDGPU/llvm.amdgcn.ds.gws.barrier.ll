@@ -32,6 +32,7 @@ define amdgpu_kernel void @gws_barrier_offset0(i32 %val) #0 {
 ; GCN:    v_mov_b32_e32 v0, s0
 ; GCN:    ds_gws_barrier v0 gds
 ; GCN:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GCN:    s_nop 0
 ; GCN:    s_endpgm
   call void @llvm.amdgcn.ds.gws.barrier(i32 %val, i32 0)
   ret void
@@ -61,6 +62,7 @@ define amdgpu_kernel void @gws_barrier_offset63(i32 %val) #0 {
 ; GCN:    v_mov_b32_e32 v0, s0
 ; GCN:    ds_gws_barrier v0 offset:63 gds
 ; GCN:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GCN:    s_nop 0
 ; GCN:    s_endpgm
   call void @llvm.amdgcn.ds.gws.barrier(i32 %val, i32 63)
   ret void
@@ -90,6 +92,7 @@ define amdgpu_kernel void @gws_barrier_sgpr_offset(i32 %val, i32 %offset) #0 {
 ; GFX9-SDAG:    v_mov_b32_e32 v0, s0
 ; GFX9-SDAG:    ds_gws_barrier v0 gds
 ; GFX9-SDAG:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GFX9-SDAG:    s_nop 0
 ; GFX9-SDAG:    s_endpgm
 ;
 ; GFX9-GISEL-LABEL: gws_barrier_sgpr_offset:
@@ -100,6 +103,7 @@ define amdgpu_kernel void @gws_barrier_sgpr_offset(i32 %val, i32 %offset) #0 {
 ; GFX9-GISEL:    s_nop 0
 ; GFX9-GISEL:    ds_gws_barrier v0 gds
 ; GFX9-GISEL:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GFX9-GISEL:    s_nop 0
 ; GFX9-GISEL:    s_endpgm
 ;
 ; GFX1011-LABEL: gws_barrier_sgpr_offset:
@@ -109,6 +113,7 @@ define amdgpu_kernel void @gws_barrier_sgpr_offset(i32 %val, i32 %offset) #0 {
 ; GFX1011:    s_lshl_b32 m0, s1, 16
 ; GFX1011:    ds_gws_barrier v0 gds
 ; GFX1011:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GFX1011:    s_nop 0
 ; GFX1011:    s_endpgm
   call void @llvm.amdgcn.ds.gws.barrier(i32 %val, i32 %offset)
   ret void
@@ -138,6 +143,7 @@ define amdgpu_kernel void @gws_barrier_sgpr_offset_add1(i32 %val, i32 %offset.ba
 ; GFX9-SDAG:    v_mov_b32_e32 v0, s0
 ; GFX9-SDAG:    ds_gws_barrier v0 offset:1 gds
 ; GFX9-SDAG:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GFX9-SDAG:    s_nop 0
 ; GFX9-SDAG:    s_endpgm
 ;
 ; GFX9-GISEL-LABEL: gws_barrier_sgpr_offset_add1:
@@ -148,6 +154,7 @@ define amdgpu_kernel void @gws_barrier_sgpr_offset_add1(i32 %val, i32 %offset.ba
 ; GFX9-GISEL:    s_nop 0
 ; GFX9-GISEL:    ds_gws_barrier v0 offset:1 gds
 ; GFX9-GISEL:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GFX9-GISEL:    s_nop 0
 ; GFX9-GISEL:    s_endpgm
 ;
 ; GFX1011-LABEL: gws_barrier_sgpr_offset_add1:
@@ -157,6 +164,7 @@ define amdgpu_kernel void @gws_barrier_sgpr_offset_add1(i32 %val, i32 %offset.ba
 ; GFX1011:    s_lshl_b32 m0, s1, 16
 ; GFX1011:    ds_gws_barrier v0 offset:1 gds
 ; GFX1011:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GFX1011:    s_nop 0
 ; GFX1011:    s_endpgm
   %offset = add i32 %offset.base, 1
   call void @llvm.amdgcn.ds.gws.barrier(i32 %val, i32 %offset)
@@ -188,6 +196,7 @@ define amdgpu_kernel void @gws_barrier_vgpr_offset(i32 %val) #0 {
 ; GFX9:    v_mov_b32_e32 v0, s0
 ; GFX9:    ds_gws_barrier v0 gds
 ; GFX9:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GFX9:    s_nop 0
 ; GFX9:    s_endpgm
 ;
 ; GFX10-LABEL: gws_barrier_vgpr_offset:
@@ -198,6 +207,7 @@ define amdgpu_kernel void @gws_barrier_vgpr_offset(i32 %val) #0 {
 ; GFX10:    v_mov_b32_e32 v0, s0
 ; GFX10:    ds_gws_barrier v0 gds
 ; GFX10:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GFX10:    s_nop 0
 ; GFX10:    s_endpgm
 ;
 ; GFX11-LABEL: gws_barrier_vgpr_offset:
@@ -210,6 +220,7 @@ define amdgpu_kernel void @gws_barrier_vgpr_offset(i32 %val) #0 {
 ; GFX11:    v_mov_b32_e32 v0, s0
 ; GFX11:    ds_gws_barrier v0 gds
 ; GFX11:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GFX11:    s_nop 0
 ; GFX11:    s_endpgm
   %vgpr.offset = call i32 @llvm.amdgcn.workitem.id.x()
   call void @llvm.amdgcn.ds.gws.barrier(i32 %val, i32 %vgpr.offset)
@@ -259,6 +270,7 @@ define amdgpu_kernel void @gws_barrier_vgpr_offset_add(i32 %val) #0 {
 ; GFX9-SDAG:    v_mov_b32_e32 v0, s0
 ; GFX9-SDAG:    ds_gws_barrier v0 offset:3 gds
 ; GFX9-SDAG:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GFX9-SDAG:    s_nop 0
 ; GFX9-SDAG:    s_endpgm
 ;
 ; GFX9-GISEL-LABEL: gws_barrier_vgpr_offset_add:
@@ -270,6 +282,7 @@ define amdgpu_kernel void @gws_barrier_vgpr_offset_add(i32 %val) #0 {
 ; GFX9-GISEL:    v_mov_b32_e32 v0, s0
 ; GFX9-GISEL:    ds_gws_barrier v0 gds
 ; GFX9-GISEL:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GFX9-GISEL:    s_nop 0
 ; GFX9-GISEL:    s_endpgm
 ;
 ; GFX10-SDAG-LABEL: gws_barrier_vgpr_offset_add:
@@ -280,6 +293,7 @@ define amdgpu_kernel void @gws_barrier_vgpr_offset_add(i32 %val) #0 {
 ; GFX10-SDAG:    v_mov_b32_e32 v0, s0
 ; GFX10-SDAG:    ds_gws_barrier v0 offset:3 gds
 ; GFX10-SDAG:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GFX10-SDAG:    s_nop 0
 ; GFX10-SDAG:    s_endpgm
 ;
 ; GFX10-GISEL-LABEL: gws_barrier_vgpr_offset_add:
@@ -291,6 +305,7 @@ define amdgpu_kernel void @gws_barrier_vgpr_offset_add(i32 %val) #0 {
 ; GFX10-GISEL:    v_mov_b32_e32 v0, s0
 ; GFX10-GISEL:    ds_gws_barrier v0 gds
 ; GFX10-GISEL:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GFX10-GISEL:    s_nop 0
 ; GFX10-GISEL:    s_endpgm
 ;
 ; GFX11-SDAG-LABEL: gws_barrier_vgpr_offset_add:
@@ -303,6 +318,7 @@ define amdgpu_kernel void @gws_barrier_vgpr_offset_add(i32 %val) #0 {
 ; GFX11-SDAG:    v_mov_b32_e32 v0, s0
 ; GFX11-SDAG:    ds_gws_barrier v0 offset:3 gds
 ; GFX11-SDAG:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GFX11-SDAG:    s_nop 0
 ; GFX11-SDAG:    s_endpgm
 ;
 ; GFX11-GISEL-LABEL: gws_barrier_vgpr_offset_add:
@@ -316,6 +332,7 @@ define amdgpu_kernel void @gws_barrier_vgpr_offset_add(i32 %val) #0 {
 ; GFX11-GISEL:    v_mov_b32_e32 v0, s0
 ; GFX11-GISEL:    ds_gws_barrier v0 gds
 ; GFX11-GISEL:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GFX11-GISEL:    s_nop 0
 ; GFX11-GISEL:    s_endpgm
   %vgpr.offset.base = call i32 @llvm.amdgcn.workitem.id.x()
   %vgpr.offset = add i32 %vgpr.offset.base, 3
@@ -500,6 +517,7 @@ define amdgpu_kernel void @gws_barrier_wait_before(i32 %val, ptr addrspace(1) %p
 ; GFX9:    v_mov_b32_e32 v0, s2
 ; GFX9:    ds_gws_barrier v0 offset:7 gds
 ; GFX9:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GFX9:    s_nop 0
 ; GFX9:    s_endpgm
 ;
 ; GFX1011-LABEL: gws_barrier_wait_before:
@@ -511,6 +529,7 @@ define amdgpu_kernel void @gws_barrier_wait_before(i32 %val, ptr addrspace(1) %p
 ; GFX1011:    v_mov_b32_e32 v1, s2
 ; GFX1011:    ds_gws_barrier v1 offset:7 gds
 ; GFX1011:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GFX1011:    s_nop 0
 ; GFX1011:    s_endpgm
   store i32 0, ptr addrspace(1) %ptr
   call void @llvm.amdgcn.ds.gws.barrier(i32 %val, i32 7)
@@ -654,6 +673,7 @@ define amdgpu_kernel void @gws_barrier_fence_before(i32 %val, ptr addrspace(1) %
 ; GFX9:    s_waitcnt vmcnt(0)
 ; GFX9:    ds_gws_barrier v0 offset:7 gds
 ; GFX9:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GFX9:    s_nop 0
 ; GFX9:    s_endpgm
 ;
 ; GFX1011-LABEL: gws_barrier_fence_before:
@@ -666,6 +686,7 @@ define amdgpu_kernel void @gws_barrier_fence_before(i32 %val, ptr addrspace(1) %
 ; GFX1011:    s_waitcnt_vscnt null, 0x0
 ; GFX1011:    ds_gws_barrier v1 offset:7 gds
 ; GFX1011:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GFX1011:    s_nop 0
 ; GFX1011:    s_endpgm
   store i32 0, ptr addrspace(1) %ptr
   fence release
@@ -810,6 +831,7 @@ define amdgpu_kernel void @gws_init_barrier(i32 %val) #0 {
 ; GCN:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
 ; GCN:    ds_gws_barrier v0 offset:7 gds
 ; GCN:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GCN:    s_nop 0
 ; GCN:    s_endpgm
   call void @llvm.amdgcn.ds.gws.init(i32 %val, i32 7)
   call void @llvm.amdgcn.ds.gws.barrier(i32 %val, i32 7)
@@ -876,6 +898,7 @@ define amdgpu_kernel void @gws_init_fence_barrier(i32 %val) #0 {
 ; GCN:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
 ; GCN:    ds_gws_barrier v0 offset:7 gds
 ; GCN:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GCN:    s_nop 0
 ; GCN:    s_endpgm
   call void @llvm.amdgcn.ds.gws.init(i32 %val, i32 7)
   fence release

@@ -2,6 +2,10 @@
 ; RUN: llc -global-isel=0 -mtriple=amdgpu9.0a-amd-amdhsa < %s | FileCheck -check-prefixes=CHECK,SDAG %s
 ; RUN: llc -global-isel=1 -mtriple=amdgpu9.0a-amd-amdhsa < %s | FileCheck -check-prefixes=CHECK,GISEL %s
 
+; SIInsertWaitcnts misses the S_NOP required between the wait after an
+; always-GDS instruction and S_ENDPGM when that wait is merged into a
+; pre-existing one. AMDGPUNewInsertWaitcnts emits it.
+
 define void @gws_init_offset0() #0 {
 ; CHECK-LABEL: gws_init_offset0:
 ; CHECK:       ; %bb.0:
@@ -68,6 +72,7 @@ define amdgpu_kernel void @gws_init_agpr_offset() #0 {
 ; CHECK-NEXT:    s_nop 0
 ; CHECK-NEXT:    ds_gws_init a0 gds
 ; CHECK-NEXT:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; CHECK-NEXT:    s_nop 0
 ; CHECK-NEXT:    s_endpgm
   %val = call i32 asm "; def $0", "=a"()
   %offset = call i32 asm "; def $0", "=a"()
@@ -131,6 +136,7 @@ define amdgpu_kernel void @gws_init_vgpr_offset_add(i32 %val) #0 {
 ; SDAG-NEXT:    v_mov_b32_e32 v0, s0
 ; SDAG-NEXT:    ds_gws_init v0 offset:3 gds
 ; SDAG-NEXT:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; SDAG-NEXT:    s_nop 0
 ; SDAG-NEXT:    s_endpgm
 ;
 ; GISEL-LABEL: gws_init_vgpr_offset_add:
@@ -148,6 +154,7 @@ define amdgpu_kernel void @gws_init_vgpr_offset_add(i32 %val) #0 {
 ; GISEL-NEXT:    s_nop 0
 ; GISEL-NEXT:    ds_gws_init v0 gds
 ; GISEL-NEXT:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+; GISEL-NEXT:    s_nop 0
 ; GISEL-NEXT:    s_endpgm
   %agpr.offset.base = call i32 asm "; def $0", "=a"()
   %agpr.offset = add i32 %agpr.offset.base, 3

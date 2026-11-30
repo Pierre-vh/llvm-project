@@ -214,8 +214,8 @@ void EventTracker::record(InstCounterType T, MachineInstr &MI, bool IsUnique,
 
   if (!isCapped(CD)) {
     CD.Count += Increment;
-    if (CD.IC->hasLimit())
-      CD.Count = std::min(CD.Count, CD.IC->getLimit() - 1);
+    if (CD.IC->hasLimit() && CD.IC->getLimit())
+      CD.Count = std::min(CD.Count, CD.IC->getLimit());
   }
 
   // Ticking the clock ages every pre-existing record by Increment.
@@ -244,10 +244,10 @@ void EventTracker::record(InstCounterType T, MachineInstr &MI, bool IsUnique,
 
 bool EventTracker::widenCount(InstCounterType T) {
   CounterData &CD = Counters[T];
-  if (!CD.isTracked() || !CD.IC->hasLimit())
+  if (!CD.isTracked() || !CD.IC->hasLimit() || !CD.IC->getLimit())
     return false;
   LLVM_DEBUG(dbgs() << "[EventTracker] Widening " << CD.IC->getName() << "\n");
-  CD.Count = CD.IC->getLimit() - 1;
+  CD.Count = CD.IC->getLimit();
   assert(isCapped(T));
   return true;
 }
@@ -434,7 +434,7 @@ void EventTracker::drainCappedRecords(InstCounterType T) {
   // TL is sorted, so iterate from the start to see oldest records, then bail
   // early.
   unsigned NumAboveCap = 0;
-  unsigned Cap = CD.IC->getLimit() - 1;
+  unsigned Cap = CD.IC->getLimit();
   for (const RecordImpl &R : CD.Timeline) {
     if (CD.waitOf(R) >= Cap)
       ++NumAboveCap;
@@ -588,8 +588,8 @@ bool EventTracker::isCapped(const CounterData &CD) const {
   // A limit of 0 happens with an unknown CPU, handle that gracefully.
   if (!CD.IC->hasLimit() || !CD.IC->getLimit())
     return false;
-  assert(CD.Count < CD.IC->getLimit() && "Counter already overflowed!");
-  return (CD.Count + 1) >= CD.IC->getLimit();
+  assert(CD.Count <= CD.IC->getLimit() && "Counter already overflowed!");
+  return CD.Count >= CD.IC->getLimit();
 }
 
 void EventTracker::mergeIncomings(CounterData &OldCData,

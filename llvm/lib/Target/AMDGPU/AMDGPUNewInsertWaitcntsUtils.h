@@ -366,6 +366,14 @@ public:
     // Same as NopAfterWait, for AtEnd (S_ENDPGM in a later block).
     bool NopAfterAtEnd = false;
 
+    // Instruction whose wait includes the function entry wait, or nullptr.
+    // That wait is emitted without a DebugLoc, so it stays in the prologue
+    // (before prologue_end) like in the old pass.
+    const MachineInstr *EntryWaitBefore = nullptr;
+
+    // Same as EntryWaitBefore, for AtEnd.
+    bool EntryWaitAtEnd = false;
+
     // Instructions (S_CBRANCH_VCCZ/VCCNZ) before which vccz must be recomputed
     // (see VCCZRecomputeTracker). Emitted after the waits of the instruction,
     // so that it ends up between the wait and the branch.
@@ -381,6 +389,8 @@ public:
       return Before == Other.Before && AtEnd == Other.AtEnd &&
              NopAfterWait == Other.NopAfterWait &&
              NopAfterAtEnd == Other.NopAfterAtEnd &&
+             EntryWaitBefore == Other.EntryWaitBefore &&
+             EntryWaitAtEnd == Other.EntryWaitAtEnd &&
              RecomputeVCCZBefore == Other.RecomputeVCCZBefore &&
              EndPgmSafeToMessage == Other.EndPgmSafeToMessage;
     }

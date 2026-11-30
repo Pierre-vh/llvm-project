@@ -37,10 +37,11 @@ public:
   /// wait for exactly \p W. Existing wait instructions are reused (if any), and
   /// new ones are inserted right before \p It. If \p It is a VINTERP
   /// instruction, its `waitexp` operand may absorb the EXP_CNT wait instead. If
-  /// \p NopAfter, an `S_NOP 0` is also inserted right before \p It.
+  /// \p NopAfter, an `S_NOP 0` is also inserted right before \p It. The new
+  /// wait instructions get \p DL as their DebugLoc.
   /// \returns true if the MIR changed.
   bool rewrite(MachineBasicBlock &MBB, MachineBasicBlock::instr_iterator It,
-               Waitcnt W, bool NopAfter);
+               Waitcnt W, bool NopAfter, const DebugLoc &DL);
 
   /// \returns the wait performed by the wait instructions that precede \p It in
   /// \p MBB, restricted to the available counters.
@@ -66,9 +67,11 @@ private:
 
   /// Creates new wait instructions before \p It for all of \p W.
   bool emitPreGFX12(MachineBasicBlock &MBB,
-                    MachineBasicBlock::instr_iterator It, const Waitcnt &W);
+                    MachineBasicBlock::instr_iterator It, const Waitcnt &W,
+                    const DebugLoc &DL);
   bool emitGFX12Plus(MachineBasicBlock &MBB,
-                     MachineBasicBlock::instr_iterator It, Waitcnt W);
+                     MachineBasicBlock::instr_iterator It, Waitcnt W,
+                     const DebugLoc &DL);
 
   const GCNSubtarget &ST;
   const SIInstrInfo &TII;

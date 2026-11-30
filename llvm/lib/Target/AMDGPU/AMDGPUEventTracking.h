@@ -291,8 +291,8 @@ public:
   /// \param Increment How many times the event increments the counter (e.g.
   /// an instruction the hardware issues as several). Every pre-existing record
   /// of \p T ages by \p Increment, and \ref count of \p T grows by
-  /// \p Increment, capped at the limit of \p T minus 1. The new record's wait
-  /// value is 0.
+  /// \p Increment, capped at the limit of \p T. The new record's wait value is
+  /// 0.
   void record(InstCounterType T, MachineInstr &MI, bool IsUnique,
               SingleHWEvent Kind, ArrayRef<MCRegUnit> RegUnits = {},
               unsigned Increment = 1);
@@ -303,9 +303,8 @@ public:
   /// \returns true if the count was widened, false otherwise.
   bool widenCount(InstCounterType T);
 
-  /// \returns true if the \ref count of \p T is at its max (Limit of the
-  /// counter minus 1), and new events do not increment the counter value
-  /// anymore.
+  /// \returns true if the \ref count of \p T is at its max (the limit of the
+  /// counter), and new events do not increment the counter value anymore.
   bool isCapped(InstCounterType T) const { return isCapped(Counters[T]); }
 
   /// Drains the timeline of \p T such that:

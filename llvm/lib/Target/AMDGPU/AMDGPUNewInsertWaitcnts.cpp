@@ -717,9 +717,16 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsRequiredBy(const State &S,
   // Counters that must be empty before MI, simplified like any other wait,
   // even at -O0. At a return, a LOAD_CNT wait that only drains cache
   // invalidates is dropped too (see removeVmemInvOnlyWait).
+  //
+  // Without vscnt, a LOAD_CNT that is indeterminate with no tracked events
+  // only has the untracked stores of the caller or a callee in flight. A
+  // return may leave stores in flight, so that wait is dropped too.
   Waitcnt Empty = removeNoOpWaits(S, getAlwaysRequiredWaitsBefore(MI));
-  if (isFunctionReturn(MI))
+  if (isFunctionReturn(MI)) {
     Empty = removeVmemInvOnlyWait(S, Empty);
+    if (!ST.hasVscnt() && S.ET.getPendingEvents(LOAD_CNT).none())
+      Empty.clear(LOAD_CNT);
+  }
   W = W.combined(Empty);
 
   // On EXEC write, we must drain pending exports and resource locks.
@@ -1098,12 +1105,17 @@ void AMDGPUNewInsertWaitcnts::recordEvents(State &S, MachineInstr &MI) {
   // For in-order counters, drain any records above the cap.
   for (const AMDGPUInstCounter &IC : InstCounters) {
     InstCounterType T = IC.getType();
-    // TODO: Check whether this is also safe for X_CNT and expert scheduling
-    // counters.
-    if (T == X_CNT || T == VM_VSRC || T == VA_VDST_WR || T == VA_VDST_RD)
+    // FIXME: Settle this.
+    //        For now, to match the output of the old pass, only drain capped
+    //        records for EXP_CNT. This is technically doable for every counter
+    //        (except maybe X_CNT and expert scheduling counters which I have
+    //        not verified yet), but adds a big delta which is noisy.
+    if (T != EXP_CNT)
       continue;
+
     if (!isOutOfOrder(S, T))
       S.ET.drainCappedRecords(T);
+    break;
   }
 
   // The waitexp operand of VINTERP is an implicit EXP_CNT wait (SIW:2744-2746).
@@ -1315,6 +1327,7 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
     Waitcnt Extra = PWA.W;
     if (NeedsEntryWait) {
       Extra = Extra.combined(getEntryWait());
+      Sol[MBB].EntryWaitBefore = &MI;
       NeedsEntryWait = false;
     }
 
@@ -1385,6 +1398,7 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
     Sol[MBB].AtEnd = W;
     Sol[MBB].NopAfterAtEnd = PWA.AlwaysGDS && PWA.W.hasWait() &&
                              isNextNonMetaEndpgm(MBB, MBB.instr_end());
+    Sol[MBB].EntryWaitAtEnd = NeedsEntryWait;
   }
 
   // Before leaving the block, perform compaction to reduce the amount of state
@@ -1436,8 +1450,8 @@ bool AMDGPUNewInsertWaitcnts::apply(const Solution &Sol) {
 
   const auto Rewrite = [&](MachineBasicBlock &MBB,
                            MachineBasicBlock::instr_iterator It, Waitcnt W,
-                           bool NopAfter) {
-    Modified |= Rewriter.rewrite(MBB, It, W, NopAfter);
+                           bool NopAfter, const DebugLoc &DL) {
+    Modified |= Rewriter.rewrite(MBB, It, W, NopAfter, DL);
 #ifndef NDEBUG
     checkRewrite(Rewriter, MBB, It, W, NopAfter);
 #endif
@@ -1454,9 +1468,13 @@ bool AMDGPUNewInsertWaitcnts::apply(const Solution &Sol) {
     // so the iteration is not invalidated.
     for (MachineInstr &MI : make_early_inc_range(MBB.instrs())) {
       auto It = BS->Before.find(&MI);
-      if (It != BS->Before.end())
+      if (It != BS->Before.end()) {
+        const DebugLoc DL = BS->EntryWaitBefore == &MI
+                                ? DebugLoc()
+                                : MBB.findDebugLoc(MI.getIterator());
         Rewrite(MBB, MI.getIterator(), It->second,
-                BS->NopAfterWait.contains(&MI));
+                BS->NopAfterWait.contains(&MI), DL);
+      }
 
       // After the rewrite, so the recompute lands between the waits and MI
       // like in the old pass (waits are inserted first, vccz recompute second).
@@ -1465,8 +1483,12 @@ bool AMDGPUNewInsertWaitcnts::apply(const Solution &Sol) {
         Modified = true;
       }
     }
-    if (BS->AtEnd)
-      Rewrite(MBB, MBB.instr_end(), *BS->AtEnd, BS->NopAfterAtEnd);
+    if (BS->AtEnd) {
+      const DebugLoc DL = BS->EntryWaitAtEnd
+                              ? DebugLoc()
+                              : MBB.findDebugLoc(MBB.instr_end());
+      Rewrite(MBB, MBB.instr_end(), *BS->AtEnd, BS->NopAfterAtEnd, DL);
+    }
   }
 
   // Same order as the old pass (SIW:3640-3748): the cache flushes and the

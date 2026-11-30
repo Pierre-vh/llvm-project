@@ -248,8 +248,9 @@ public:
   bool hasLimit() const { return Limit != NoLimit; }
 
   /// \return the hardware limit for this counter, or \c NoLimit if there is
-  /// none. Hardware will stall new instruction issues for this counter when the
-  /// limit is reached to prevent overflow.
+  /// none. This is the maximum number of events in flight: hardware stalls new
+  /// instruction issues for this counter while the limit is reached, to prevent
+  /// overflow.
   unsigned getLimit() const { return Limit; }
 
   /// \return the canonical name for this counter on the target.

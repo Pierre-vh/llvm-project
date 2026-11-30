@@ -107,7 +107,7 @@ Waitcnt WaitcntRewriter::restrictToCounters(Waitcnt W) const {
 
 bool WaitcntRewriter::rewrite(MachineBasicBlock &MBB,
                               MachineBasicBlock::instr_iterator It, Waitcnt W,
-                              bool NopAfter) {
+                              bool NopAfter, const DebugLoc &DL) {
   W = restrictToCounters(W);
 
   // TODO: Should this collect waits instead to be more robust ? Can we have
@@ -122,8 +122,8 @@ bool WaitcntRewriter::rewrite(MachineBasicBlock &MBB,
   bool Modified = ST.hasExtendedWaitCounts() ? reuseGFX12Plus(Begin, It, W)
                                              : reusePreGFX12(Begin, It, W);
   Modified |= foldIntoVINTERP(MBB, It, W);
-  Modified |= ST.hasExtendedWaitCounts() ? emitGFX12Plus(MBB, It, W)
-                                         : emitPreGFX12(MBB, It, W);
+  Modified |= ST.hasExtendedWaitCounts() ? emitGFX12Plus(MBB, It, W, DL)
+                                         : emitPreGFX12(MBB, It, W, DL);
 
   if (NopAfter) {
     BuildMI(MBB, It, MBB.findDebugLoc(It), TII.get(AMDGPU::S_NOP)).addImm(0);
@@ -355,9 +355,8 @@ bool WaitcntRewriter::foldIntoVINTERP(MachineBasicBlock &MBB,
 
 bool WaitcntRewriter::emitPreGFX12(MachineBasicBlock &MBB,
                                    MachineBasicBlock::instr_iterator It,
-                                   const Waitcnt &W) {
+                                   const Waitcnt &W, const DebugLoc &DL) {
   // FIXME: Add profiling expansion here
-  const DebugLoc &DL = MBB.findDebugLoc(It);
   bool Modified = false;
 
   if (W.hasWaitExceptStoreCnt()) {
@@ -379,9 +378,8 @@ bool WaitcntRewriter::emitPreGFX12(MachineBasicBlock &MBB,
 
 bool WaitcntRewriter::emitGFX12Plus(MachineBasicBlock &MBB,
                                     MachineBasicBlock::instr_iterator It,
-                                    Waitcnt W) {
+                                    Waitcnt W, const DebugLoc &DL) {
   // FIXME: Add profiling expansion here
-  const DebugLoc &DL = MBB.findDebugLoc(It);
   bool Modified = false;
 
   // Prefer the combined waits when DS_CNT is involved.
