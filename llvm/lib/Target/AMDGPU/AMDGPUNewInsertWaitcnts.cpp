@@ -58,10 +58,6 @@ struct PassOptions {
   ///
   /// FIXME: Number demands an investigation.
   unsigned GlobalLimit = 32;
-  /// Whether to run verify after apply.
-  ///
-  /// TODO: use CL opt for this?
-  bool Verify = false;
 };
 
 struct State {
@@ -126,9 +122,6 @@ private:
   /// each decision point.
   /// \returns true if the MIR changed.
   bool apply(const Solution &Sol);
-
-  /// Checks that the emitted MIR satisfies every dependency (debug aid).
-  void verify();
 
   /// Walks \p MBB from its in-state (rebuilt from \p Preds, the out-states
   /// of its predecessors) and leaves its out-state in \p S. Blocks in
@@ -276,13 +269,6 @@ private:
   /// plus the counters added by \p Flags (see \ref ZeroWaitFlags).
   Waitcnt getAllZeroWaitcnt(ZeroWaitFlags Flags = ZW_Default) const;
 
-#ifndef NDEBUG
-  /// Asserts that the rewritten preceding waits of \p It wait for exactly \p W.
-  void checkRewrite(const WaitcntRewriter &Rewriter, MachineBasicBlock &MBB,
-                    MachineBasicBlock::instr_iterator It, const Waitcnt &W,
-                    bool NopAfter) const;
-#endif
-
   /// \returns the wait at the start of a non-entry function, for the
   /// operations its caller left in flight (stores excluded).
   Waitcnt getEntryWait() const;
@@ -302,6 +288,19 @@ private:
   /// \returns true if, given \p S, a waitcnt N for \p T will have to become a
   /// conservative waitcnt 0 instead.
   bool willNeedWaitZero(const State &S, InstCounterType T) const;
+
+#ifndef NDEBUG
+  /// \returns true if \p W has a non-zero wait on a counter for which
+  /// \ref willNeedWaitZero is true in \p S. applyWait ignores such a wait.
+  bool hasPartialWaitOnZeroOnlyCounter(const State &S, const Waitcnt &W) const;
+#endif
+
+#ifdef EXPENSIVE_CHECKS
+  /// Asserts that every dependency of \p MI is resolved in \p S, the state
+  /// after applying \p W, the wait before \p MI.
+  void checkDependenciesResolved(const State &S, const MachineInstr &MI,
+                                 const Waitcnt &W);
+#endif
 
   /// \returns the wait on \p T that guarantees completion of a record whose
   /// wait value is \p WaitValue: 0 if \p willNeedWaitZero returns true, else
@@ -566,6 +565,12 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsBefore(const State &S,
   }
 
   // TODO: WAIT_ASYNCMARK in the preceding waits (App. B).
+
+  // A partial wait on a counter that needs a wait for 0 would be skipped by
+  // applyWait, leaving the dependency in flight. Waits already in the code
+  // (Preceding) are exempt: they come from the input and are not relied upon.
+  assert(!hasPartialWaitOnZeroOnlyCounter(S, Dep.combined(ExtraWait)) &&
+         "partial wait on a counter that needs a wait for 0");
 
   Rest = Rest.combined(Dep);
   removeImpliedWaits(S, Kept.combined(Rest), Rest);
@@ -1089,11 +1094,11 @@ void AMDGPUNewInsertWaitcnts::recordEvents(State &S, MachineInstr &MI) {
     if (T == X_CNT && (S.ET.getPendingEvents(X_CNT) - CounterEvents).any())
       S.ET.drain(X_CNT, 0);
 
-    const bool IsUnique = recordNeedsIdentity(ST, MI, IsTgSplit);
     // V_WMMA_SCALE instructions use the VOP3PX2 encoding, which the hardware
     // treats as two VOP3P instructions: VA_VDST is incremented twice
-    // (SIW:874-883).
     unsigned Increment = 1;
+    const bool IsUnique = recordNeedsIdentity(ST, MI, IsTgSplit);
+
     if ((T == VA_VDST_RD || T == VA_VDST_WR) &&
         AMDGPU::getHasMatrixScale(MI.getOpcode()) &&
         ST.hasVOP3PX2IncrementsVaVdstTwice())
@@ -1259,6 +1264,38 @@ bool AMDGPUNewInsertWaitcnts::willNeedWaitZero(const State &S,
   return isOutOfOrder(S, T) || flatForcesZero(S, T);
 }
 
+#ifndef NDEBUG
+bool AMDGPUNewInsertWaitcnts::hasPartialWaitOnZeroOnlyCounter(
+    const State &S, const Waitcnt &W) const {
+  return any_of(InstCounters, [&](const AMDGPUInstCounter &IC) {
+    const InstCounterType T = IC.getType();
+    const unsigned V = W.get(T);
+    return V != 0 && V != ~0u && willNeedWaitZero(S, T);
+  });
+}
+#endif
+
+#ifdef EXPENSIVE_CHECKS
+void AMDGPUNewInsertWaitcnts::checkDependenciesResolved(const State &S,
+                                                        const MachineInstr &MI,
+                                                        const Waitcnt &W) {
+  // The waits requested by getWaitsRequiredBy must be the ones applyWait
+  // drains. X_CNT and VM_VSRC waits may have been dropped because other waits
+  // of W imply them.
+  Waitcnt Left = getWaitsRequiredBy(S, MI);
+  removeWaitsResolvedByHardware(MI, Left, /*ApplyOnly=*/nullptr);
+  removeImpliedWaits(S, W.combined(Left), Left);
+  // Only the available counters matter: e.g. getAllZeroWaitcnt also sets the
+  // ones the target doesn't have.
+  if (any_of(InstCounters, [&](const AMDGPUInstCounter &IC) {
+        return Left.get(IC.getType()) != ~0u;
+      })) {
+    dbgs() << "Unresolved " << Left << "before " << MI;
+    llvm_unreachable("MI still has unresolved dependencies");
+  }
+}
+#endif
+
 unsigned AMDGPUNewInsertWaitcnts::waitFor(const State &S, InstCounterType T,
                                           unsigned WaitValue) const {
   if (willNeedWaitZero(S, T))
@@ -1357,6 +1394,10 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
     applyWait(S, W.combined(ApplyOnly));
     WP.W = W;
 
+#ifdef EXPENSIVE_CHECKS
+    checkDependenciesResolved(S, MI, W);
+#endif
+
     // A forced drain must leave nothing in flight, e.g. if getAllZeroWaitcnt
     // misses a counter. Checked before the terminator records its own events.
     assert((MI.getIterator() != MBB.getFirstTerminator() ||
@@ -1380,12 +1421,6 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
     Preceding = {};
     PWA = {removeNoOpWaits(S, getWaitsForcedAfter(MI)),
            TII.isAlwaysGDS(MI.getOpcode())};
-
-    // TODO: May want to verify less often once the pass is stable?
-#if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
-    if (Opts.Verify)
-      S.ET.verify();
-#endif
   }
 
   // This handles MBBs without terminators (fall-through).
@@ -1405,7 +1440,14 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
     WP.NopAfterWait = PWA.AlwaysGDS && PWA.W.hasWait() &&
                       isNextNonMetaEndpgm(MBB, MBB.instr_end());
     WP.IsEntryWait = NeedsEntryWait;
+    NeedsEntryWait = false;
+  } else {
+    // The forced wait after the last instruction is only consumed by the next
+    // decision point, or by the end-of-block wait of a fallthrough block.
+    assert(!PWA.W.hasWait() &&
+           "forced wait after the last instruction is lost");
   }
+  assert(!NeedsEntryWait && "entry wait was never placed");
 
   // Before leaving the block, perform compaction to reduce the amount of state
   // we hold.
@@ -1469,12 +1511,10 @@ bool AMDGPUNewInsertWaitcnts::apply(const Solution &Sol) {
              "entry wait not on the first point of the entry block");
       assert((!WP.SafeToDeallocVGPRs || (WP.MI && isEndPgm(*WP.MI))) &&
              "VGPR dealloc info on a non-S_ENDPGM point");
+      assert((!WP.NopAfterWait || WP.W.hasWait()) && "S_NOP without a wait");
 
       const DebugLoc DL = WP.IsEntryWait ? DebugLoc() : MBB.findDebugLoc(It);
       Modified |= Rewriter.rewrite(MBB, It, WP.W, WP.NopAfterWait, DL);
-#ifndef NDEBUG
-      checkRewrite(Rewriter, MBB, It, WP.W, WP.NopAfterWait);
-#endif
 
       // After the rewrite, so the recompute lands between the waits and MI.
       if (WP.RecomputeVCCZ) {
@@ -1511,57 +1551,6 @@ bool AMDGPUNewInsertWaitcnts::apply(const Solution &Sol) {
   return Modified;
 }
 
-#ifndef NDEBUG
-void AMDGPUNewInsertWaitcnts::checkRewrite(const WaitcntRewriter &Rewriter,
-                                           MachineBasicBlock &MBB,
-                                           MachineBasicBlock::instr_iterator It,
-                                           const Waitcnt &W,
-                                           bool NopAfter) const {
-  // The rewritten preceding waits must wait for exactly W. A VINTERP's original
-  // waitexp may be stronger than W on EXP_CNT. Encodings have no "no wait"
-  // value: a field left alone decodes to the counter limit, which never blocks,
-  // so values at or above the limit compare equal to ~0u.
-  //
-  // With NopAfter, the rewrite put an S_NOP between the waits and It, which
-  // stops the preceding-waits scan: decode from the S_NOP instead.
-  MachineBasicBlock::instr_iterator DecodeIt = It;
-  if (NopAfter) {
-    assert(DecodeIt != MBB.instr_begin() &&
-           std::prev(DecodeIt)->getOpcode() == AMDGPU::S_NOP &&
-           "expected the S_NOP inserted after the waits");
-    DecodeIt = std::prev(DecodeIt);
-  }
-  Waitcnt Got = Rewriter.decodePrecedingWaits(MBB, DecodeIt);
-  // VA_VDST_RD and VA_VDST_WR share one S_WAITCNT_DEPCTR field, which gets the
-  // stricter of the two, and decodes into both.
-  Waitcnt Want = W;
-  if (IsExpertMode) {
-    unsigned VaVdst = std::min(W.get(VA_VDST_RD), W.get(VA_VDST_WR));
-    Want.set(VA_VDST_RD, VaVdst);
-    Want.set(VA_VDST_WR, VaVdst);
-  }
-  bool IsVINTERP = It != MBB.instr_end() && SIInstrInfo::isVINTERP(*It);
-  for (const AMDGPUInstCounter &IC : InstCounters) {
-    InstCounterType T = IC.getType();
-    const auto Normalize = [&](unsigned V) {
-      return IC.hasLimit() && V >= IC.getLimit() ? ~0u : V;
-    };
-    unsigned GotV = Normalize(Got.get(T));
-    unsigned WantV = Normalize(Want.get(T));
-    bool OK = (IsVINTERP && T == EXP_CNT) ? GotV <= WantV : GotV == WantV;
-    if (!OK) {
-      dbgs() << "Expected " << Want << "Got " << Got << "in " << MBB.getName()
-             << '\n';
-      llvm_unreachable("emitted waits differ from the solution");
-    }
-  }
-}
-#endif
-
-void AMDGPUNewInsertWaitcnts::verify() {
-  // TODO in a future batch of work; not critical for now.
-}
-
 bool AMDGPUNewInsertWaitcnts::insertVGPRDeallocs(const Solution &Sol) {
   VGPRDeallocMode Mode = getVGPRDeallocMode(MF, ST, TRI, OptNone);
   if (Mode == VGPRDeallocMode::None)
@@ -1593,8 +1582,6 @@ bool AMDGPUNewInsertWaitcnts::run() {
   Solution Sol;
   solve(Sol);
   Modified |= apply(Sol);
-  if (Opts.Verify)
-    verify();
 
   return Modified;
 }

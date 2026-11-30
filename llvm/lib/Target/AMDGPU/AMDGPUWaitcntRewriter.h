@@ -65,6 +65,14 @@ private:
   bool foldIntoVINTERP(MachineBasicBlock &MBB,
                        MachineBasicBlock::instr_iterator It, Waitcnt &W);
 
+#ifndef NDEBUG
+  /// \returns true if the wait instructions preceding \p It wait for at least
+  /// \p Want on every counter.
+  bool emitsAtLeast(MachineBasicBlock &MBB,
+                    MachineBasicBlock::instr_iterator It,
+                    const Waitcnt &Want) const;
+#endif
+
   /// Creates new wait instructions before \p It for all of \p W.
   bool emitPreGFX12(MachineBasicBlock &MBB,
                     MachineBasicBlock::instr_iterator It, const Waitcnt &W,

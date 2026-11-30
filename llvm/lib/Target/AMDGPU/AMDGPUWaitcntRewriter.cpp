@@ -109,6 +109,10 @@ bool WaitcntRewriter::rewrite(MachineBasicBlock &MBB,
                               MachineBasicBlock::instr_iterator It, Waitcnt W,
                               bool NopAfter, const DebugLoc &DL) {
   W = restrictToCounters(W);
+#ifndef NDEBUG
+  // The reuse and emit steps clear W as they go.
+  const Waitcnt Want = W;
+#endif
 
   // TODO: Should this collect waits instead to be more robust ? Can we have
   // cases with, e.g.
@@ -124,6 +128,11 @@ bool WaitcntRewriter::rewrite(MachineBasicBlock &MBB,
   Modified |= foldIntoVINTERP(MBB, It, W);
   Modified |= ST.hasExtendedWaitCounts() ? emitGFX12Plus(MBB, It, W, DL)
                                          : emitPreGFX12(MBB, It, W, DL);
+
+  // Checked before the S_NOP is inserted: it would stop the preceding-waits
+  // scan.
+  assert(emitsAtLeast(MBB, It, Want) &&
+         "emitted waits are weaker than requested");
 
   if (NopAfter) {
     BuildMI(MBB, It, MBB.findDebugLoc(It), TII.get(AMDGPU::S_NOP)).addImm(0);
@@ -439,3 +448,21 @@ Waitcnt WaitcntRewriter::decodePrecedingWaits(
 
   return restrictToCounters(W);
 }
+
+#ifndef NDEBUG
+bool WaitcntRewriter::emitsAtLeast(MachineBasicBlock &MBB,
+                                   MachineBasicBlock::instr_iterator It,
+                                   const Waitcnt &Want) const {
+  // Waits stronger than Want are fine: e.g. a VINTERP's original waitexp, or
+  // VA_VDST_RD and VA_VDST_WR sharing one S_WAITCNT_DEPCTR field that gets the
+  // stricter of the two.
+  const Waitcnt Got = decodePrecedingWaits(MBB, It);
+  return all_of(Counters, [&](const AMDGPUInstCounter &C) {
+    const InstCounterType T = C.getType();
+    // A wait at or above the limit never blocks: nothing has to be emitted.
+    if (C.hasLimit() && Want.get(T) >= C.getLimit())
+      return true;
+    return Got.get(T) <= Want.get(T);
+  });
+}
+#endif
