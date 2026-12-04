@@ -262,14 +262,26 @@ void EventTracker::drain(InstCounterType T, unsigned N) {
   if (N == 0) {
     CD.eraseOldest(CD.Timeline.size());
     CD.Count = 0;
-    CD.Clock = 0;
+    // Keep the clock running so stamps taken before the drain stay comparable
+    // to later ones. All of them are now dead.
+    CD.Watermark = CD.Clock;
 
     CD.IsIndeterminate = false;
   } else {
     CD.Count = std::min(CD.Count, N);
 
+    // Events with a wait value >= N have completed: their stamps are
+    // <= Clock - N. N > Clock is routine (e.g. a wait on a counter that saw
+    // few events), hence the saturation.
+    if (CD.Clock > N)
+      CD.Watermark = std::max(CD.Watermark, CD.Clock - N);
+
     // The timeline is sorted by descending wait value, so the records to
     // remove form a prefix.
+    // NOTE: we could eventually do a "lazy deletion" and remove later, because we can mark
+    //       records as dead just by increasing the watermark. It makes things a bit more
+    //       complicated (have to handle potentially dead records) but may be worth considering
+    //       later.
     auto *RmEnd = find_if(
         CD.Timeline, [&](const RecordImpl &R) { return CD.waitOf(R) < N; });
     LLVM_DEBUG(
@@ -501,6 +513,12 @@ void EventTracker::verify() const {
     //  - The stamp of a record cannot exceed the clock.
     //  - The wait value of a record cannot exceed the value of the counter.
     //  - The register units of a record are sorted and unique.
+    if (C.Watermark > C.Clock) {
+      OnError();
+      dbgs() << "Watermark=" << C.Watermark << " Clock=" << C.Clock << '\n';
+      llvm_unreachable("watermark is ahead of the clock");
+    }
+
     for (const RecordImpl &CR : C.Timeline) {
       EventTrackerRecord ETR(CR, C);
       if (CR.Stamp > C.Clock) {
@@ -508,6 +526,13 @@ void EventTracker::verify() const {
         dbgs() << "Concerning Record: Stamp=" << CR.Stamp
                << " Clock=" << C.Clock << '\n';
         llvm_unreachable("record stamp is ahead of the clock");
+      }
+
+      if (!C.isLive(CR.Stamp)) {
+        OnError();
+        dbgs() << "Concerning Record: Stamp=" << CR.Stamp
+               << " Watermark=" << C.Watermark << '\n';
+        llvm_unreachable("record stamp is at or below the watermark");
       }
 
       if (C.waitOf(CR) > C.Count && !isCapped(C)) {
@@ -599,8 +624,10 @@ void EventTracker::mergeIncomings(CounterData &OldCData,
   CData.IC = OldCData.IC;
   // Map of MachineInstr* -> record + merged wait value.
   DenseMap<MachineInstr *, std::pair<RecordImpl, unsigned>> Acc;
-  // Upper bound of the merged wait values. Records are rebased on it below.
-  uint32_t LargestWait = 0;
+  // Largest live span (Clock - Watermark) across predecessors. It bounds every
+  // merged wait value, and the merged clock is set to it below so that every
+  // stamp live in a predecessor can be rebased without underflow.
+  uint32_t LargestSpan = 0;
 
   for (const EventTracker *Pred : Preds) {
     const CounterData &PredCData = Pred->Counters[CData.IC->getType()];
@@ -611,12 +638,15 @@ void EventTracker::mergeIncomings(CounterData &OldCData,
 
     CData.IsIndeterminate |= PredCData.IsIndeterminate;
 
+    assert(PredCData.Watermark <= PredCData.Clock);
+    LargestSpan =
+        std::max(LargestSpan, PredCData.Clock - PredCData.Watermark);
+
     for (const RecordImpl &PredEntry : PredCData.Timeline) {
       // At a join, collapse records from all predecessors with the same
       // MachineInstr into a single record whose wait value is the minimum
       // across predecessors (i.e. the most conservative one).
       uint32_t Wait = PredCData.waitOf(PredEntry);
-      LargestWait = std::max(LargestWait, Wait);
       auto [It, Inserted] = Acc.try_emplace(PredEntry.MI, PredEntry, Wait);
       if (!Inserted) {
         // FIXME: Known limitation: records are only identified by their
@@ -634,11 +664,12 @@ void EventTracker::mergeIncomings(CounterData &OldCData,
     }
   }
 
-  // Rebase all records on a fresh clock. LargestWait is >= every merged
-  // wait value, so no stamp underflows. The oldest stamp is not necessarily
-  // 0 (the max is taken before the per-identity min), which is fine as
-  // stamps are only meaningful relative to the clock.
-  CData.Clock = LargestWait;
+  // Rebase all records on a fresh clock. A live record's wait value is below
+  // its predecessor's span, so LargestSpan is > every merged wait value and no
+  // stamp underflows or lands on the watermark. Stamps are only meaningful
+  // relative to the clock.
+  CData.Clock = LargestSpan;
+  CData.Watermark = 0;
   for (auto &[MI, RecAndWait] : Acc) {
     auto &[Rec, Wait] = RecAndWait;
     Rec.Stamp = CData.Clock - Wait;

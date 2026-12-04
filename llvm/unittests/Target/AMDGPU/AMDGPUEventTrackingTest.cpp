@@ -1574,4 +1574,162 @@ TEST_F(AMDGPUGFX12EventTrackingTest, SinglePredecessorJoin) {
   EXPECT_EQ(ET1Dup.getWaitValueForYoungest(AMDGPU::LOAD_CNT, RU(1)), 0u);
 }
 
+/// Records made after a full drain get the same wait values as on a fresh
+/// tracker, and later partial drains only see them.
+TEST_F(AMDGPUGFX12EventTrackingTest, RecordAfterFullDrain) {
+  ASSERT_TRUE(parseMIR(ThreeLoadsMIR));
+  MachineFunction &MF = getMF("ThreeLoads");
+  MachineBasicBlock &BB0 = *MF.getBlockNumbered(0);
+  MachineInstr &A = BB0.front();
+  MachineInstr &B = *std::next(BB0.begin());
+  MachineInstr &C = *std::next(BB0.begin(), 2);
+
+  constexpr InstCounterType T = AMDGPU::LOAD_CNT;
+  const SingleHWEvent Read = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
+
+  EventTracker &ET = enterBlock(BB0);
+  ET.record(T, A, /*IsUnique=*/false, Read, keepUnits(RU(1)));
+  ET.record(T, B, /*IsUnique=*/false, Read, keepUnits(RU(2)));
+  ET.drain(T);
+  EXPECT_TRUE(TrackerRecordsChecker(ET, T).unused());
+
+  ET.record(T, C, /*IsUnique=*/false, Read, keepUnits(RU(3)));
+  ET.record(T, A, /*IsUnique=*/false, Read, keepUnits(RU(1)));
+#if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
+  ET.verify();
+#endif
+  {
+    auto LoadCnt = TrackerRecordsChecker(ET, T);
+    EXPECT_EQ(LoadCnt.getCount(), 2u);
+    EXPECT_TRUE(LoadCnt.hasRecords({
+        {AMDGPU::GLOBAL_LOAD_DWORD, 1},
+        {AMDGPU::GLOBAL_LOAD_DWORD, 0},
+    }));
+  }
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1)), 0u);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(2)), std::nullopt);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(3)), 1u);
+
+  ET.drain(T, 1);
+#if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
+  ET.verify();
+#endif
+  {
+    auto LoadCnt = TrackerRecordsChecker(ET, T);
+    EXPECT_EQ(LoadCnt.getCount(), 1u);
+    EXPECT_TRUE(LoadCnt.hasRecords({{AMDGPU::GLOBAL_LOAD_DWORD, 0, &BB0}}));
+  }
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1)), 0u);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(3)), std::nullopt);
+
+  // After a full drain, the tracker is equal to a fresh one that saw the same
+  // records.
+  ET.drain(T);
+  ET.record(T, B, /*IsUnique=*/false, Read, keepUnits(RU(2)));
+  EventTracker Fresh(BB0, Counters);
+  Fresh.record(T, B, /*IsUnique=*/false, Read, keepUnits(RU(2)));
+  EXPECT_TRUE(ET == Fresh);
+}
+
+/// A loop join where the live span of the backedge (clock minus watermark) is
+/// larger than its largest record wait value, because drainIf removed the
+/// oldest record. Wait values must be unaffected by the rebase.
+TEST_F(AMDGPUGFX12EventTrackingTest, LoopJoinSpanAboveLargestWait) {
+  StringRef MIR = R"(
+name:            LoopJoinSpan
+body:             |
+  bb.0:
+    successors: %bb.1
+    liveins: $vgpr4_vgpr5, $vgpr6_vgpr7, $scc
+
+  bb.1:
+    successors: %bb.1, %bb.2
+    liveins: $vgpr4_vgpr5, $vgpr6_vgpr7, $scc
+    $vgpr4 = GLOBAL_LOAD_DWORD $vgpr4_vgpr5, 0, 0, implicit $exec
+    $vgpr6 = GLOBAL_LOAD_DWORD $vgpr6_vgpr7, 0, 0, implicit $exec
+    S_CBRANCH_SCC1 %bb.1, implicit $scc
+    S_BRANCH %bb.2
+
+  bb.2:
+    S_ENDPGM 0
+...
+)";
+  ASSERT_TRUE(parseMIR(MIR));
+  MachineFunction &MF = getMF("LoopJoinSpan");
+  MachineBasicBlock &BB0 = *MF.getBlockNumbered(0);
+  MachineBasicBlock &BB1 = *MF.getBlockNumbered(1);
+  MachineInstr &A = BB1.front();
+  MachineInstr &B = *std::next(BB1.begin());
+
+  constexpr InstCounterType T = AMDGPU::LOAD_CNT;
+  const SingleHWEvent Read = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
+
+  enterBlock(BB0);
+  auto VisitLoop = [&]() -> EventTracker & {
+    EventTracker &ET = enterBlock(BB1);
+#if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
+    ET.verify();
+#endif
+    ET.record(T, A, /*IsUnique=*/false, Read, keepUnits(RU(1)));
+    ET.record(T, B, /*IsUnique=*/false, Read, keepUnits(RU(2)));
+    return ET;
+  };
+
+  // First visit: A = 1, B = 0. Remove A: the span (2) now exceeds the largest
+  // wait value (0).
+  EventTracker &ET = VisitLoop();
+  ET.drainIf(T, [&](const EventTrackerRecord &R) { return R.getMI() == &A; });
+  {
+    auto LoadCnt = TrackerRecordsChecker(ET, T);
+    EXPECT_EQ(LoadCnt.getCount(), 2u);
+    EXPECT_TRUE(LoadCnt.hasRecords({{AMDGPU::GLOBAL_LOAD_DWORD, 0}}));
+    EXPECT_EQ(LoadCnt.front().MI, &B);
+  }
+
+  // Second visit: B from the backedge is 0 at the join, then aged by 2.
+  // B is recorded twice (backedge and this iteration), A once.
+  VisitLoop();
+  {
+    auto LoadCnt = TrackerRecordsChecker(ET, T);
+    EXPECT_EQ(LoadCnt.getCount(), 4u);
+    EXPECT_TRUE(LoadCnt.hasRecords({
+        {AMDGPU::GLOBAL_LOAD_DWORD, 2},
+        {AMDGPU::GLOBAL_LOAD_DWORD, 1},
+        {AMDGPU::GLOBAL_LOAD_DWORD, 0},
+    }));
+  }
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1)), 1u);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(2)), 0u);
+
+  // A partial drain after the rebase removes exactly the records with a wait
+  // value >= N.
+  ET.drain(T, 2);
+#if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
+  ET.verify();
+#endif
+  {
+    auto LoadCnt = TrackerRecordsChecker(ET, T);
+    EXPECT_EQ(LoadCnt.getCount(), 2u);
+    EXPECT_TRUE(LoadCnt.hasRecords({
+        {AMDGPU::GLOBAL_LOAD_DWORD, 1},
+        {AMDGPU::GLOBAL_LOAD_DWORD, 0},
+    }));
+  }
+
+  // Third visit: the records from the backedge are aged by 2.
+  VisitLoop();
+#if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
+  ET.verify();
+#endif
+  {
+    auto LoadCnt = TrackerRecordsChecker(ET, T);
+    EXPECT_TRUE(LoadCnt.hasRecords({
+        {AMDGPU::GLOBAL_LOAD_DWORD, 3},
+        {AMDGPU::GLOBAL_LOAD_DWORD, 2},
+        {AMDGPU::GLOBAL_LOAD_DWORD, 1},
+        {AMDGPU::GLOBAL_LOAD_DWORD, 0},
+    }));
+  }
+}
+
 } // namespace

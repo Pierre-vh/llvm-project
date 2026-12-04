@@ -152,6 +152,13 @@ struct CounterData {
   /// widened, so the wait values of records can be derived from it.
   uint32_t Clock = 0;
 
+  /// Stamps at or below the watermark belong to events that are known to have
+  /// completed: a stamp is live iff `Stamp > Watermark`. Raised by
+  /// \ref EventTracker::drain, reset to 0 by joins that rebase the clock.
+  /// Invariant: `Watermark <= Clock`, and every record in \ref Timeline is
+  /// live.
+  uint32_t Watermark = 0;
+
   /// Cached pending events. Updated when recording new events, recomputed
   /// whenever events are removed.
   HWEvents PendingEventsCache;
@@ -172,6 +179,9 @@ struct CounterData {
     assert(Stamp <= Clock);
     return Clock - Stamp;
   }
+
+  /// \returns true if events recorded at \p Stamp may still be in flight.
+  bool isLive(uint32_t Stamp) const { return Stamp > Watermark; }
 
   /// \returns the stamp of the youngest record that has any of \p RegUnits,
   /// or std::nullopt if no record has any of them.
