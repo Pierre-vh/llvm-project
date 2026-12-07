@@ -251,6 +251,12 @@ private:
   /// Records the events of \p MI into \p S.
   void recordEvents(State &S, MachineInstr &MI);
 
+  /// \returns true if the records of \p MI must be kept by
+  /// \ref EventTracker::doCompaction (the IsUnique flag of
+  /// \ref EventTracker::record), even when younger records with the same
+  /// register units and kind shadow them.
+  bool recordNeedsIdentity(const MachineInstr &MI) const;
+
   /// Models unknown stores left in flight by a caller or callee (T6).
   void setStateOnFunctionEntryOrReturn(State &S);
 
@@ -1141,7 +1147,7 @@ void AMDGPUNewInsertWaitcnts::recordEvents(State &S, MachineInstr &MI) {
     // V_WMMA_SCALE instructions use the VOP3PX2 encoding, which the hardware
     // treats as two VOP3P instructions: VA_VDST is incremented twice
     unsigned Increment = 1;
-    const bool IsUnique = recordNeedsIdentity(ST, MI, IsTgSplit);
+    const bool IsUnique = recordNeedsIdentity(MI);
 
     if ((T == VA_VDST_RD || T == VA_VDST_WR) &&
         AMDGPU::getHasMatrixScale(MI.getOpcode()) &&
@@ -1186,6 +1192,26 @@ void AMDGPUNewInsertWaitcnts::recordEvents(State &S, MachineInstr &MI) {
 
   if (MI.getOpcode() == AMDGPU::ASYNCMARK)
     S.Async.Marks.push_back(S.Async.LastAsync);
+}
+
+bool AMDGPUNewInsertWaitcnts::recordNeedsIdentity(
+    const MachineInstr &MI) const {
+  // FIXME:
+  // On targets where !hasFlatLgkmVMemCountInOrder, we must keep the
+  // FLAT instructions that can access both LDS and GLOBAL because
+  // they can force us to emit a vmcnt(0) wait.
+  // This is not ideal, all we really need to know is whether one
+  // is pending or not - we don't need full identity.
+  // Can we update the HWEvents set to remove this need ? Same for
+  // PointSampleAccel. Another option is to make the tracker a bit more generic;
+  // allow us to set additional, opaque flags on top of the HWEvent kind? Then
+  // we can mark instructions with interesting properties and leverage that
+  // instead.
+  return TII.isNonAsyncLdsDmaWrite(MI) || TII.isSMRD(MI) ||
+         (!ST.hasFlatLgkmVMemCountInOrder() &&
+          TII.mayAccessVMEMAndLDSThroughFlat(MI, IsTgSplit)) ||
+         mayUsePointSampleAccel(ST, MI) ||
+         SIInstrInfo::isSBarrierSCCWrite(MI.getOpcode());
 }
 
 void AMDGPUNewInsertWaitcnts::setStateOnFunctionEntryOrReturn(State &S) {

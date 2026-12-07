@@ -23,6 +23,62 @@
 namespace llvm {
 namespace AMDGPU {
 
+//===----------------------------------------------------------------------===//
+// Instruction Helpers
+//===----------------------------------------------------------------------===//
+
+bool isEndPgm(const MachineInstr &MI) {
+  return MI.getOpcode() == AMDGPU::S_ENDPGM ||
+         MI.getOpcode() == AMDGPU::S_ENDPGM_SAVED;
+}
+
+bool isFunctionReturn(const MachineInstr &MI) {
+  switch (MI.getOpcode()) {
+  case AMDGPU::SI_RETURN_TO_EPILOG:
+  case AMDGPU::SI_RETURN:
+  case AMDGPU::SI_WHOLE_WAVE_FUNC_RETURN:
+  case AMDGPU::S_SETPC_B64_return:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool isVmemAccess(const SIInstrInfo &TII, const MachineInstr &MI) {
+  return (TII.isFLAT(MI) && TII.mayAccessVMEMThroughFlat(MI)) ||
+         (TII.isVMEM(MI) && !getMUBUFIsBufferInv(MI.getOpcode()));
+}
+
+bool mayUsePointSampleAccel(const GCNSubtarget &ST, const MachineInstr &MI) {
+  if (!ST.hasPointSampleAccel() || !SIInstrInfo::isMIMG(MI))
+    return false;
+
+  const MIMGInfo *Info = getMIMGInfo(MI.getOpcode());
+  const MIMGBaseOpcodeInfo *BaseInfo = getMIMGBaseOpcodeInfo(Info->BaseOpcode);
+  return BaseInfo->PointSampleAccel;
+}
+
+bool isNextNonMetaEndpgm(MachineBasicBlock &MBB,
+                         MachineBasicBlock::instr_iterator It) {
+  MachineFunction::iterator BlockIt = MBB.getIterator();
+  MachineFunction::iterator BlockEnd = MBB.getParent()->end();
+  while (true) {
+    if (It == BlockIt->instr_end()) {
+      if (++BlockIt == BlockEnd)
+        return false;
+      It = BlockIt->instr_begin();
+      continue;
+    }
+    if (!It->isMetaInstruction())
+      return It->getOpcode() == AMDGPU::S_ENDPGM;
+    ++It;
+  }
+}
+
+//===----------------------------------------------------------------------===//
+// Wait Instructions
+//===----------------------------------------------------------------------===//
+
 bool isWaitInstr(const MachineInstr &MI, bool IsExpertMode) {
   unsigned Opcode = SIInstrInfo::getNonSoftWaitcntOpcode(MI.getOpcode());
   switch (Opcode) {
@@ -115,9 +171,29 @@ getPrecedingWaitsBegin(MachineBasicBlock &MBB,
   return Begin;
 }
 
-bool isEndPgm(const MachineInstr &MI) {
-  return MI.getOpcode() == AMDGPU::S_ENDPGM ||
-         MI.getOpcode() == AMDGPU::S_ENDPGM_SAVED;
+void PrecedingWaits::add(MachineInstr &MI, const IsaVersion &IV) {
+  // Expert mode is the most permissive: the caller has already filtered.
+  assert(isWaitInstr(MI, /*IsExpertMode=*/true));
+
+  unsigned Opcode = SIInstrInfo::getNonSoftWaitcntOpcode(MI.getOpcode());
+  bool IsSoft = (Opcode != MI.getOpcode());
+
+  if (Opcode == AMDGPU::S_WAITCNT_lds_direct) {
+    SeenLDSDirectWait = true;
+    return;
+  }
+
+  if (Opcode == AMDGPU::WAIT_ASYNCMARK) {
+    AsyncMarkWaits.push_back(static_cast<unsigned>(MI.getOperand(0).getImm()));
+    return;
+  }
+
+  Waitcnt W = decode(MI, IV);
+  // S_WAITCNT_DEPCTR has no soft variant but is simplified like a soft inst.
+  if (IsSoft || Opcode == AMDGPU::S_WAITCNT_DEPCTR)
+    SoftWaits.push_back(W);
+  else
+    CombinedWaits = CombinedWaits.combined(W);
 }
 
 Waitcnt mergeVaVdst(Waitcnt W) {
@@ -127,153 +203,9 @@ Waitcnt mergeVaVdst(Waitcnt W) {
   return W;
 }
 
-bool isVmemAccess(const SIInstrInfo &TII, const MachineInstr &MI) {
-  return (TII.isFLAT(MI) && TII.mayAccessVMEMThroughFlat(MI)) ||
-         (TII.isVMEM(MI) && !getMUBUFIsBufferInv(MI.getOpcode()));
-}
-
-bool shouldUpdateAsyncMark(const SIInstrInfo &TII, const MachineInstr &MI,
-                           InstCounterType T) {
-  // Port of SIInsertWaitcnts::shouldUpdateAsyncMark.
-  if (SIInstrInfo::usesTENSOR_CNT(MI))
-    return T == TENSOR_CNT;
-  if (!TII.isAsyncLdsDmaWrite(MI))
-    return false;
-  if (SIInstrInfo::usesASYNC_CNT(MI))
-    return T == ASYNC_CNT;
-  return T == LOAD_CNT;
-}
-
-unsigned AsyncMarkState::getIndex(InstCounterType T) {
-  const auto *It = find(Counters, T);
-  assert(It != std::end(Counters) && "not an async counter");
-  return It - std::begin(Counters);
-}
-
-void AsyncMarkState::clear() {
-  LastAsync = {};
-  Marks.clear();
-}
-
-void AsyncMarkState::eraseOldestMarks(unsigned N) {
-  Marks.erase(Marks.begin(), Marks.begin() + N);
-}
-
-void AsyncMarkState::join(const EventTrackerRebaser &RB,
-                          ArrayRef<const AsyncMarkState *> Preds) {
-  assert(!is_contained(Preds, this) && "joining into a predecessor");
-  clear();
-
-  size_t Size = 0;
-  for (const AsyncMarkState *P : Preds)
-    Size = std::max(Size, P->Marks.size());
-  Size = std::min<size_t>(Size, MaxMarks);
-  Marks.resize(Size);
-
-  // Keeps the youngest checkpoint: max() of the old pass's scores, absent
-  // being the identity.
-  const auto MergeInto = [&](Snapshot &Dst, const MachineBasicBlock &Pred,
-                             const Snapshot &Src) {
-    for (auto [D, S] : zip_equal(Dst, Src)) {
-      if (!S)
-        continue;
-      std::optional<EventTrackerCheckpoint> CP = RB.translate(Pred, *S);
-      if (CP && (!D || *D < *CP))
-        D = CP;
-    }
-  };
-
-  for (const AsyncMarkState *P : Preds) {
-    const MachineBasicBlock &Pred = *P->MBB;
-    MergeInto(LastAsync, Pred, P->LastAsync);
-    // Align by recency, from the back. Marks older than the MaxMarks youngest
-    // are dropped.
-    ArrayRef<Snapshot> PredMarks = ArrayRef(P->Marks).take_back(Size);
-    for (auto [Dst, Src] : zip(reverse(Marks), reverse(PredMarks)))
-      MergeInto(Dst, Pred, Src);
-  }
-}
-
-bool AsyncMarkState::equals(const EventTracker &ET, const AsyncMarkState &Other,
-                            const EventTracker &OtherET) const {
-  using WaitValues = std::array<std::optional<unsigned>, NumCounters>;
-  const auto GetWaitValues = [](const EventTracker &ET, const Snapshot &Snap) {
-    WaitValues Values;
-    for (auto [V, CP] : zip_equal(Values, Snap)) {
-      if (CP)
-        V = ET.getWaitValue(*CP);
-    }
-    return Values;
-  };
-  const auto SameWaitValues = [&](const Snapshot &A, const Snapshot &B) {
-    return GetWaitValues(ET, A) == GetWaitValues(OtherET, B);
-  };
-
-  if (Marks.size() != Other.Marks.size() ||
-      !SameWaitValues(LastAsync, Other.LastAsync))
-    return false;
-  return all_of(zip_equal(Marks, Other.Marks), [&](const auto &Pair) {
-    return SameWaitValues(std::get<0>(Pair), std::get<1>(Pair));
-  });
-}
-
-bool AsyncMarkState::isDead(const EventTracker &ET) const {
-  const auto IsDead = [&](const Snapshot &Snap) {
-    return none_of(Snap, [&](const std::optional<EventTrackerCheckpoint> &CP) {
-      return CP && ET.getWaitValue(*CP);
-    });
-  };
-  return IsDead(LastAsync) && all_of(Marks, IsDead);
-}
-
-bool removeRedundantSoftXcnts(MachineBasicBlock &MBB, const SIInstrInfo &TII,
-                              bool IsTgSplit) {
-  if (MBB.size() <= 1)
-    return false;
-
-  bool Modified = false;
-  // The last atomic RMW with a soft xcnt right before it, in the current
-  // sequence.
-  MachineInstr *LastAtomicWithSoftXcnt = nullptr;
-
-  for (MachineInstr &MI : drop_begin(MBB)) {
-    // A non-LDS access that only loads or only stores ends the sequence.
-    bool IsLDS = TII.isDS(MI) ||
-                 (TII.isFLAT(MI) && TII.mayAccessLDSThroughFlat(MI, IsTgSplit));
-    if (!IsLDS && (MI.mayLoad() ^ MI.mayStore()))
-      LastAtomicWithSoftXcnt = nullptr;
-
-    bool IsAtomicRMW =
-        SIInstrFlags::isMaybeAtomic(MI) && MI.mayLoad() && MI.mayStore();
-    MachineInstr &PrevMI = *MI.getPrevNode();
-    if (PrevMI.getOpcode() != AMDGPU::S_WAIT_XCNT_soft || !IsAtomicRMW)
-      continue;
-
-    if (LastAtomicWithSoftXcnt) {
-      PrevMI.eraseFromParent();
-      Modified = true;
-    }
-    LastAtomicWithSoftXcnt = &MI;
-  }
-  return Modified;
-}
-
-bool isNextNonMetaEndpgm(MachineBasicBlock &MBB,
-                         MachineBasicBlock::instr_iterator It) {
-  MachineFunction::iterator BlockIt = MBB.getIterator();
-  MachineFunction::iterator BlockEnd = MBB.getParent()->end();
-  while (true) {
-    if (It == BlockIt->instr_end()) {
-      if (++BlockIt == BlockEnd)
-        return false;
-      It = BlockIt->instr_begin();
-      continue;
-    }
-    if (!It->isMetaInstruction())
-      return It->getOpcode() == AMDGPU::S_ENDPGM;
-    ++It;
-  }
-}
+//===----------------------------------------------------------------------===//
+// Register and Memory Dependencies
+//===----------------------------------------------------------------------===//
 
 bool trackedRegsOverlap(const SIRegisterInfo &TRI, MCRegister A, MCRegister B) {
   if (!A.isValid() || !B.isValid())
@@ -498,19 +430,6 @@ static bool updatesVMCntOnly(const MachineInstr &MI) {
          SIInstrInfo::isFLATGlobal(MI) || SIInstrInfo::isFLATScratch(MI);
 }
 
-/// \returns true if \p ST supports point sample acceleration and \p MI is an
-/// image instruction it may be applied to. Whether it is actually applied is
-/// decided by the hardware, so this is conservative.
-static bool mayUsePointSampleAccel(const GCNSubtarget &ST,
-                                   const MachineInstr &MI) {
-  if (!ST.hasPointSampleAccel() || !SIInstrInfo::isMIMG(MI))
-    return false;
-
-  const MIMGInfo *Info = getMIMGInfo(MI.getOpcode());
-  const MIMGBaseOpcodeInfo *BaseInfo = getMIMGBaseOpcodeInfo(Info->BaseOpcode);
-  return BaseInfo->PointSampleAccel;
-}
-
 /// \returns the events that a VGPR written by the VMEM instruction \p MI is
 /// pending on.
 static HWEvents getVGPRWriteEvents(const GCNSubtarget &ST,
@@ -520,39 +439,6 @@ static HWEvents getVGPRWriteEvents(const GCNSubtarget &ST,
   if (mayUsePointSampleAccel(ST, MI))
     Events |= HWEvents::VMEM_READ_ACCESS;
   return Events;
-}
-
-/// \returns the other 16-bit half of \p Reg if \p Reg is a 16-bit register,
-/// or an invalid register otherwise.
-static MCRegister getOther16BitHalf(const SIRegisterInfo &TRI, MCRegister Reg) {
-  const TargetRegisterClass *RC = TRI.getPhysRegBaseClass(Reg);
-  if (!RC || TRI.getRegSizeInBits(*RC) != 16)
-    return MCRegister();
-
-  MCRegister Reg32 = TRI.get32BitRegister(Reg);
-  return TRI.getSubReg(Reg32,
-                       isHi16Reg(Reg, TRI) ? AMDGPU::lo16 : AMDGPU::hi16);
-}
-
-bool recordNeedsIdentity(const GCNSubtarget &ST, const MachineInstr &MI,
-                         bool IsTgSplit) {
-  // FIXME:
-  // On targets where !hasFlatLgkmVMemCountInOrder, we must keep the
-  // FLAT instructions that can access both LDS and GLOBAL because
-  // they can force us to emit a vmcnt(0) wait.
-  // This is not ideal, all we really need to know is whether one
-  // is pending or not - we don't need full identity.
-  // Can we update the HWEvents set to remove this need ? Same for
-  // PointSampleAccel. Another option is to make the tracker a bit more generic;
-  // allow us to set additional, opaque flags on top of the HWEvent kind? Then
-  // we can mark instructions with interesting properties and leverage that
-  // instead.
-  const SIInstrInfo &TII = *ST.getInstrInfo();
-  return TII.isNonAsyncLdsDmaWrite(MI) || TII.isSMRD(MI) ||
-         (!ST.hasFlatLgkmVMemCountInOrder() &&
-          TII.mayAccessVMEMAndLDSThroughFlat(MI, IsTgSplit)) ||
-         mayUsePointSampleAccel(ST, MI) ||
-         SIInstrInfo::isSBarrierSCCWrite(MI.getOpcode());
 }
 
 bool isInOrderVGPRWrite(const GCNSubtarget &ST, const MachineInstr &MI,
@@ -576,6 +462,18 @@ bool isInOrderVGPRWrite(const GCNSubtarget &ST, const MachineInstr &MI,
   if (mayUsePointSampleAccel(ST, MI))
     InOrderEvents &= HWEvents::VMEM_READ_ACCESS;
   return !(getVGPRWriteEvents(ST, TII, P) - InOrderEvents).any();
+}
+
+/// \returns the other 16-bit half of \p Reg if \p Reg is a 16-bit register,
+/// or an invalid register otherwise.
+static MCRegister getOther16BitHalf(const SIRegisterInfo &TRI, MCRegister Reg) {
+  const TargetRegisterClass *RC = TRI.getPhysRegBaseClass(Reg);
+  if (!RC || TRI.getRegSizeInBits(*RC) != 16)
+    return MCRegister();
+
+  MCRegister Reg32 = TRI.get32BitRegister(Reg);
+  return TRI.getSubReg(Reg32,
+                       isHi16Reg(Reg, TRI) ? AMDGPU::lo16 : AMDGPU::hi16);
 }
 
 namespace {
@@ -799,6 +697,110 @@ bool mayStoreToLoadedAddress(const MachineInstr &MI, const MachineInstr &Load) {
   return false;
 }
 
+//===----------------------------------------------------------------------===//
+// Async Marks
+//===----------------------------------------------------------------------===//
+
+bool shouldUpdateAsyncMark(const SIInstrInfo &TII, const MachineInstr &MI,
+                           InstCounterType T) {
+  // Port of SIInsertWaitcnts::shouldUpdateAsyncMark.
+  if (SIInstrInfo::usesTENSOR_CNT(MI))
+    return T == TENSOR_CNT;
+  if (!TII.isAsyncLdsDmaWrite(MI))
+    return false;
+  if (SIInstrInfo::usesASYNC_CNT(MI))
+    return T == ASYNC_CNT;
+  return T == LOAD_CNT;
+}
+
+unsigned AsyncMarkState::getIndex(InstCounterType T) {
+  const auto *It = find(Counters, T);
+  assert(It != std::end(Counters) && "not an async counter");
+  return It - std::begin(Counters);
+}
+
+void AsyncMarkState::clear() {
+  LastAsync = {};
+  Marks.clear();
+}
+
+void AsyncMarkState::eraseOldestMarks(unsigned N) {
+  Marks.erase(Marks.begin(), Marks.begin() + N);
+}
+
+void AsyncMarkState::join(const EventTrackerRebaser &RB,
+                          ArrayRef<const AsyncMarkState *> Preds) {
+  assert(!is_contained(Preds, this) && "joining into a predecessor");
+  clear();
+
+  size_t Size = 0;
+  for (const AsyncMarkState *P : Preds)
+    Size = std::max(Size, P->Marks.size());
+  Size = std::min<size_t>(Size, MaxMarks);
+  Marks.resize(Size);
+
+  // Keeps the youngest checkpoint: max() of the old pass's scores, absent
+  // being the identity.
+  const auto MergeInto = [&](Snapshot &Dst, const MachineBasicBlock &Pred,
+                             const Snapshot &Src) {
+    for (auto [D, S] : zip_equal(Dst, Src)) {
+      if (!S)
+        continue;
+      std::optional<EventTrackerCheckpoint> CP = RB.translate(Pred, *S);
+      if (CP && (!D || *D < *CP))
+        D = CP;
+    }
+  };
+
+  for (const AsyncMarkState *P : Preds) {
+    const MachineBasicBlock &Pred = *P->MBB;
+    MergeInto(LastAsync, Pred, P->LastAsync);
+    // Align by recency, from the back. Marks older than the MaxMarks youngest
+    // are dropped.
+    ArrayRef<Snapshot> PredMarks = ArrayRef(P->Marks).take_back(Size);
+    for (auto [Dst, Src] : zip(reverse(Marks), reverse(PredMarks)))
+      MergeInto(Dst, Pred, Src);
+  }
+}
+
+bool AsyncMarkState::equals(const EventTracker &ET, const AsyncMarkState &Other,
+                            const EventTracker &OtherET) const {
+  using WaitValues = std::array<std::optional<unsigned>, NumCounters>;
+  const auto GetWaitValues = [](const EventTracker &ET, const Snapshot &Snap) {
+    WaitValues Values;
+    for (auto [V, CP] : zip_equal(Values, Snap)) {
+      if (CP)
+        V = ET.getWaitValue(*CP);
+    }
+    return Values;
+  };
+  const auto SameWaitValues = [&](const Snapshot &A, const Snapshot &B) {
+    return GetWaitValues(ET, A) == GetWaitValues(OtherET, B);
+  };
+
+  if (Marks.size() != Other.Marks.size() ||
+      !SameWaitValues(LastAsync, Other.LastAsync))
+    return false;
+  return all_of(zip_equal(Marks, Other.Marks), [&](const auto &Pair) {
+    return SameWaitValues(std::get<0>(Pair), std::get<1>(Pair));
+  });
+}
+
+bool AsyncMarkState::isDead(const EventTracker &ET) const {
+  const auto IsDead = [&](const Snapshot &Snap) {
+    return none_of(Snap, [&](const std::optional<EventTrackerCheckpoint> &CP) {
+      return CP && ET.getWaitValue(*CP);
+    });
+  };
+  return IsDead(LastAsync) && all_of(Marks, IsDead);
+}
+
+//===----------------------------------------------------------------------===//
+// Reverse Post-Order Utilities
+//
+// FIXME: Could this go into its own separate file ? e.g. AMDGPURPOUtils.h
+//===----------------------------------------------------------------------===//
+
 WaitcntRPOInfo::WaitcntRPOInfo(MachineFunction &MF) {
   DenseSet<MachineBasicBlock *> Seen;
   unsigned RPOIdx = 0;
@@ -835,6 +837,16 @@ void RPOWorklist::push(const MachineBasicBlock *MBB) {
   Worklist[RPO.getRPOIndex(*MBB)] = true;
 }
 
+//===----------------------------------------------------------------------===//
+// Loop Utils
+//===----------------------------------------------------------------------===//
+
+static bool isVMEMOrFlatVMEM(const SIInstrInfo &TII, const MachineInstr &MI) {
+  if (SIInstrInfo::isFLAT(MI))
+    return TII.mayAccessVMEMThroughFlat(MI);
+  return SIInstrInfo::isVMEM(MI);
+}
+
 const WaitcntLoopPreheaderInfo::Entry *
 WaitcntLoopPreheaderInfo::getPreheaderInfo(const MachineBasicBlock &MBB) const {
   // MBB is outside the loop it preheads: look the loop up via its successor.
@@ -851,12 +863,6 @@ WaitcntLoopPreheaderInfo::getPreheaderInfo(const MachineBasicBlock &MBB) const {
   if (It == Entries.end())
     return nullptr;
   return &It->second;
-}
-
-static bool isVMEMOrFlatVMEM(const SIInstrInfo &TII, const MachineInstr &MI) {
-  if (SIInstrInfo::isFLAT(MI))
-    return TII.mayAccessVMEMThroughFlat(MI);
-  return SIInstrInfo::isVMEM(MI);
 }
 
 void WaitcntLoopPreheaderInfo::init() {
@@ -975,199 +981,9 @@ void WaitcntLoopPreheaderInfo::init() {
   }
 }
 
-bool insertScalarStoreCacheFlushes(MachineFunction &MF, const GCNSubtarget &ST,
-                                   const SIInstrInfo &TII) {
-  if (!ST.hasScalarStores())
-    return false;
-
-  // Single scan: remember the terminating blocks and whether any scalar store
-  // exists.
-  SmallVector<MachineBasicBlock *, 4> EndBlocks;
-  bool HaveScalarStores = false;
-  for (MachineBasicBlock &MBB : MF) {
-    for (MachineInstr &MI : MBB) {
-      HaveScalarStores |= TII.isScalarStore(MI);
-      // A block with two terminators is pushed twice which is harmless because
-      // the second visit sees the flush inserted by the first.
-      if (MI.getOpcode() == AMDGPU::S_ENDPGM ||
-          MI.getOpcode() == AMDGPU::SI_RETURN_TO_EPILOG)
-        EndBlocks.push_back(&MBB);
-    }
-  }
-  if (!HaveScalarStores)
-    return false;
-
-  bool Modified = false;
-  for (MachineBasicBlock *MBB : EndBlocks) {
-    // An explicit flush makes later terminators safe until the next scalar
-    // store.
-    bool SeenDCacheWB = false;
-    for (MachineInstr &MI : make_early_inc_range(*MBB)) {
-      if (MI.getOpcode() == AMDGPU::S_DCACHE_WB)
-        SeenDCacheWB = true;
-      else if (TII.isScalarStore(MI))
-        SeenDCacheWB = false;
-
-      if ((MI.getOpcode() == AMDGPU::S_ENDPGM ||
-           MI.getOpcode() == AMDGPU::SI_RETURN_TO_EPILOG) &&
-          !SeenDCacheWB) {
-        BuildMI(*MBB, MI, MI.getDebugLoc(), TII.get(AMDGPU::S_DCACHE_WB));
-        SeenDCacheWB = true;
-        Modified = true;
-      }
-    }
-  }
-  return Modified;
-}
-
-bool isFunctionReturn(const MachineInstr &MI) {
-  switch (MI.getOpcode()) {
-  case AMDGPU::SI_RETURN_TO_EPILOG:
-  case AMDGPU::SI_RETURN:
-  case AMDGPU::SI_WHOLE_WAVE_FUNC_RETURN:
-  case AMDGPU::S_SETPC_B64_return:
-    return true;
-  default:
-    return false;
-  }
-}
-
-/// Inserts `S_SETREG_IMM32_B32 SCHED_MODE` before \p I, setting the scheduling
-/// mode to expert (2) if \p ExpertMode, else to the default (0).
-static void setSchedulingMode(MachineBasicBlock &MBB,
-                              MachineBasicBlock::instr_iterator I,
-                              bool ExpertMode, const SIInstrInfo &TII) {
-  const uint64_t EncodedReg = Hwreg::HwregEncoding::encode(
-      Hwreg::ID_SCHED_MODE, Hwreg::HwregOffset::Default, 2);
-  BuildMI(MBB, I, DebugLoc(), TII.get(AMDGPU::S_SETREG_IMM32_B32))
-      .addImm(ExpertMode ? 2 : 0)
-      .addImm(EncodedReg);
-}
-
-bool insertExpertSchedulingModeChanges(MachineFunction &MF,
-                                       const SIInstrInfo &TII,
-                                       const WaitcntRPOInfo &RPO) {
-  // Collect first: the insertions after calls would otherwise be visited.
-  SmallVector<MachineInstr *, 8> Calls;
-  SmallVector<MachineInstr *, 4> Returns;
-  for (MachineBasicBlock *MBB : RPO) {
-    for (MachineInstr &MI : MBB->instrs()) {
-      // Same order of checks as the old pass: calls first (SIW:2393-2397).
-      if (MI.isCall())
-        Calls.push_back(&MI);
-      else if (isFunctionReturn(MI))
-        Returns.push_back(&MI);
-    }
-  }
-
-  MachineBasicBlock &EntryBB = MF.front();
-  MachineBasicBlock::instr_iterator I = EntryBB.instr_begin();
-  while (I != EntryBB.instr_end() && I->isMetaInstruction())
-    ++I;
-  setSchedulingMode(EntryBB, I, /*ExpertMode=*/true, TII);
-
-  for (MachineInstr *MI : Calls) {
-    MachineBasicBlock &MBB = *MI->getParent();
-    setSchedulingMode(MBB, MI->getIterator(), /*ExpertMode=*/false, TII);
-    setSchedulingMode(MBB, std::next(MI->getIterator()), /*ExpertMode=*/true,
-                      TII);
-  }
-
-  for (MachineInstr *MI : Returns)
-    setSchedulingMode(*MI->getParent(), MI->getIterator(),
-                      /*ExpertMode=*/false, TII);
-
-  return true;
-}
-
-bool insertEntryFunctionPrologue(MachineFunction &MF, const GCNSubtarget &ST,
-                                 const SIInstrInfo &TII) {
-  assert(MF.getInfo<SIMachineFunctionInfo>()->isEntryFunction());
-  bool Modified = false;
-  MachineBasicBlock &EntryBB = MF.front();
-  // Everything is inserted before the original first instruction, so the
-  // insertions keep their order.
-  MachineBasicBlock::instr_iterator InsertPt = EntryBB.instr_begin();
-
-  if (ST.hasWaitXcnt() && ST.isXNACKEnabled()) {
-    // Set REPLAY_MODE (bit 25) in MODE register to enable multi-group XNACK
-    // replay. This aligns hardware behavior with the X_CNT wait insertion,
-    // which assumes multi-group mode.
-    const uint64_t RegEncoding =
-        Hwreg::HwregEncoding::encode(Hwreg::ID_MODE, 25, 1);
-    BuildMI(EntryBB, InsertPt, DebugLoc(), TII.get(AMDGPU::S_SETREG_IMM32_B32))
-        .addImm(1)
-        .addImm(RegEncoding);
-    Modified = true;
-  }
-
-  if (ST.hasRequiresInitialUnclausedVmem()) {
-    // Hardware entry points must begin with a specific sequence:
-    //   S_MOV_B64 S[64:65], 0
-    //   V_NOP
-    //   GLOBAL_PREFETCH_B8 V0, S[64:65] SCOPE:SCOPE_SE TH:TH_LOAD_RT
-    BuildMI(EntryBB, InsertPt, DebugLoc(), TII.get(AMDGPU::S_MOV_B64),
-            AMDGPU::SGPR64_SGPR65)
-        .addImm(0);
-    BuildMI(EntryBB, InsertPt, DebugLoc(), TII.get(AMDGPU::V_NOP_e32));
-    BuildMI(EntryBB, InsertPt, DebugLoc(),
-            TII.get(AMDGPU::GLOBAL_PREFETCH_B8_SADDR))
-        .addReg(AMDGPU::SGPR64_SGPR65)
-        .addReg(AMDGPU::VGPR0, RegState::Undef)
-        .addImm(0)
-        .addImm(CPol::SCOPE_SE | CPol::TH_RT);
-    Modified = true;
-  }
-
-  return Modified;
-}
-
-VGPRDeallocMode getVGPRDeallocMode(const MachineFunction &MF,
-                                   const GCNSubtarget &ST,
-                                   const SIRegisterInfo &TRI, bool OptNone) {
-  if (OptNone)
-    return VGPRDeallocMode::None;
-
-  if (MF.getInfo<SIMachineFunctionInfo>()->isDynamicVGPREnabled())
-    return VGPRDeallocMode::Dynamic;
-
-  if (ST.getGeneration() < AMDGPUSubtarget::GFX11)
-    return VGPRDeallocMode::None;
-
-  // Skip if waveslot limited: only deallocate if calls make
-  // the VGPR count unknown, or occupancy is VGPR limited. A short waveslot
-  // limited kernel runs slower with the deallocation.
-  const MachineRegisterInfo &MRI = MF.getRegInfo();
-  if (MF.getFrameInfo().hasCalls() ||
-      ST.getOccupancyWithNumVGPRs(
-          TRI.getNumUsedPhysRegs(MRI, AMDGPU::VGPR_32RegClass),
-          /*IsDynamicVGPR=*/false) < ST.getMaxWavesPerEU())
-    return VGPRDeallocMode::Message;
-  return VGPRDeallocMode::None;
-}
-
-bool emitVGPRDealloc(MachineInstr &EndPgm, VGPRDeallocMode Mode,
-                     bool SafeToMessage, const GCNSubtarget &ST,
-                     const SIInstrInfo &TII) {
-  MachineBasicBlock &MBB = *EndPgm.getParent();
-  const DebugLoc &DL = EndPgm.getDebugLoc();
-  switch (Mode) {
-  case VGPRDeallocMode::None:
-    return false;
-  case VGPRDeallocMode::Dynamic:
-    BuildMI(MBB, EndPgm, DL, TII.get(AMDGPU::S_ALLOC_VGPR)).addImm(0);
-    return true;
-  case VGPRDeallocMode::Message:
-    if (!SafeToMessage)
-      return false;
-    if (ST.requiresNopBeforeDeallocVGPRs())
-      BuildMI(MBB, EndPgm, DL, TII.get(AMDGPU::S_NOP)).addImm(0);
-    BuildMI(MBB, EndPgm, DL, TII.get(AMDGPU::S_SENDMSG))
-        .addImm(AMDGPU::SendMsg::ID_DEALLOC_VGPRS_GFX11Plus);
-    return true;
-  }
-  llvm_unreachable("covered switch");
-}
+//===----------------------------------------------------------------------===//
+// VCCZ Utils
+//===----------------------------------------------------------------------===//
 
 VCCZRecomputeTracker::VCCZRecomputeTracker(const GCNSubtarget &ST,
                                            const SIInstrInfo &TII)
@@ -1230,29 +1046,222 @@ void emitVCCZRecompute(MachineBasicBlock &MBB,
       .addReg(TRI.getVCC());
 }
 
-void PrecedingWaits::add(MachineInstr &MI, const IsaVersion &IV) {
-  // Expert mode is the most permissive: the caller has already filtered.
-  assert(isWaitInstr(MI, /*IsExpertMode=*/true));
+//===----------------------------------------------------------------------===//
+// Function-Level Transforms
+//===----------------------------------------------------------------------===//
 
-  unsigned Opcode = SIInstrInfo::getNonSoftWaitcntOpcode(MI.getOpcode());
-  bool IsSoft = (Opcode != MI.getOpcode());
+bool removeRedundantSoftXcnts(MachineBasicBlock &MBB, const SIInstrInfo &TII,
+                              bool IsTgSplit) {
+  if (MBB.size() <= 1)
+    return false;
 
-  if (Opcode == AMDGPU::S_WAITCNT_lds_direct) {
-    SeenLDSDirectWait = true;
-    return;
+  bool Modified = false;
+  // The last atomic RMW with a soft xcnt right before it, in the current
+  // sequence.
+  MachineInstr *LastAtomicWithSoftXcnt = nullptr;
+
+  for (MachineInstr &MI : drop_begin(MBB)) {
+    // A non-LDS access that only loads or only stores ends the sequence.
+    bool IsLDS = TII.isDS(MI) ||
+                 (TII.isFLAT(MI) && TII.mayAccessLDSThroughFlat(MI, IsTgSplit));
+    if (!IsLDS && (MI.mayLoad() ^ MI.mayStore()))
+      LastAtomicWithSoftXcnt = nullptr;
+
+    bool IsAtomicRMW =
+        SIInstrFlags::isMaybeAtomic(MI) && MI.mayLoad() && MI.mayStore();
+    MachineInstr &PrevMI = *MI.getPrevNode();
+    if (PrevMI.getOpcode() != AMDGPU::S_WAIT_XCNT_soft || !IsAtomicRMW)
+      continue;
+
+    if (LastAtomicWithSoftXcnt) {
+      PrevMI.eraseFromParent();
+      Modified = true;
+    }
+    LastAtomicWithSoftXcnt = &MI;
+  }
+  return Modified;
+}
+
+bool insertScalarStoreCacheFlushes(MachineFunction &MF, const GCNSubtarget &ST,
+                                   const SIInstrInfo &TII) {
+  if (!ST.hasScalarStores())
+    return false;
+
+  // Single scan: remember the terminating blocks and whether any scalar store
+  // exists.
+  SmallVector<MachineBasicBlock *, 4> EndBlocks;
+  bool HaveScalarStores = false;
+  for (MachineBasicBlock &MBB : MF) {
+    for (MachineInstr &MI : MBB) {
+      HaveScalarStores |= TII.isScalarStore(MI);
+      // A block with two terminators is pushed twice which is harmless because
+      // the second visit sees the flush inserted by the first.
+      if (MI.getOpcode() == AMDGPU::S_ENDPGM ||
+          MI.getOpcode() == AMDGPU::SI_RETURN_TO_EPILOG)
+        EndBlocks.push_back(&MBB);
+    }
+  }
+  if (!HaveScalarStores)
+    return false;
+
+  bool Modified = false;
+  for (MachineBasicBlock *MBB : EndBlocks) {
+    // An explicit flush makes later terminators safe until the next scalar
+    // store.
+    bool SeenDCacheWB = false;
+    for (MachineInstr &MI : make_early_inc_range(*MBB)) {
+      if (MI.getOpcode() == AMDGPU::S_DCACHE_WB)
+        SeenDCacheWB = true;
+      else if (TII.isScalarStore(MI))
+        SeenDCacheWB = false;
+
+      if ((MI.getOpcode() == AMDGPU::S_ENDPGM ||
+           MI.getOpcode() == AMDGPU::SI_RETURN_TO_EPILOG) &&
+          !SeenDCacheWB) {
+        BuildMI(*MBB, MI, MI.getDebugLoc(), TII.get(AMDGPU::S_DCACHE_WB));
+        SeenDCacheWB = true;
+        Modified = true;
+      }
+    }
+  }
+  return Modified;
+}
+
+VGPRDeallocMode getVGPRDeallocMode(const MachineFunction &MF,
+                                   const GCNSubtarget &ST,
+                                   const SIRegisterInfo &TRI, bool OptNone) {
+  if (OptNone)
+    return VGPRDeallocMode::None;
+
+  if (MF.getInfo<SIMachineFunctionInfo>()->isDynamicVGPREnabled())
+    return VGPRDeallocMode::Dynamic;
+
+  if (ST.getGeneration() < AMDGPUSubtarget::GFX11)
+    return VGPRDeallocMode::None;
+
+  // Skip if waveslot limited: only deallocate if calls make
+  // the VGPR count unknown, or occupancy is VGPR limited. A short waveslot
+  // limited kernel runs slower with the deallocation.
+  const MachineRegisterInfo &MRI = MF.getRegInfo();
+  if (MF.getFrameInfo().hasCalls() ||
+      ST.getOccupancyWithNumVGPRs(
+          TRI.getNumUsedPhysRegs(MRI, AMDGPU::VGPR_32RegClass),
+          /*IsDynamicVGPR=*/false) < ST.getMaxWavesPerEU())
+    return VGPRDeallocMode::Message;
+  return VGPRDeallocMode::None;
+}
+
+bool emitVGPRDealloc(MachineInstr &EndPgm, VGPRDeallocMode Mode,
+                     bool SafeToMessage, const GCNSubtarget &ST,
+                     const SIInstrInfo &TII) {
+  MachineBasicBlock &MBB = *EndPgm.getParent();
+  const DebugLoc &DL = EndPgm.getDebugLoc();
+  switch (Mode) {
+  case VGPRDeallocMode::None:
+    return false;
+  case VGPRDeallocMode::Dynamic:
+    BuildMI(MBB, EndPgm, DL, TII.get(AMDGPU::S_ALLOC_VGPR)).addImm(0);
+    return true;
+  case VGPRDeallocMode::Message:
+    if (!SafeToMessage)
+      return false;
+    if (ST.requiresNopBeforeDeallocVGPRs())
+      BuildMI(MBB, EndPgm, DL, TII.get(AMDGPU::S_NOP)).addImm(0);
+    BuildMI(MBB, EndPgm, DL, TII.get(AMDGPU::S_SENDMSG))
+        .addImm(AMDGPU::SendMsg::ID_DEALLOC_VGPRS_GFX11Plus);
+    return true;
+  }
+  llvm_unreachable("covered switch");
+}
+
+bool insertEntryFunctionPrologue(MachineFunction &MF, const GCNSubtarget &ST,
+                                 const SIInstrInfo &TII) {
+  assert(MF.getInfo<SIMachineFunctionInfo>()->isEntryFunction());
+  bool Modified = false;
+  MachineBasicBlock &EntryBB = MF.front();
+  // Everything is inserted before the original first instruction, so the
+  // insertions keep their order.
+  MachineBasicBlock::instr_iterator InsertPt = EntryBB.instr_begin();
+
+  if (ST.hasWaitXcnt() && ST.isXNACKEnabled()) {
+    // Set REPLAY_MODE (bit 25) in MODE register to enable multi-group XNACK
+    // replay. This aligns hardware behavior with the X_CNT wait insertion,
+    // which assumes multi-group mode.
+    const uint64_t RegEncoding =
+        Hwreg::HwregEncoding::encode(Hwreg::ID_MODE, 25, 1);
+    BuildMI(EntryBB, InsertPt, DebugLoc(), TII.get(AMDGPU::S_SETREG_IMM32_B32))
+        .addImm(1)
+        .addImm(RegEncoding);
+    Modified = true;
   }
 
-  if (Opcode == AMDGPU::WAIT_ASYNCMARK) {
-    AsyncMarkWaits.push_back(static_cast<unsigned>(MI.getOperand(0).getImm()));
-    return;
+  if (ST.hasRequiresInitialUnclausedVmem()) {
+    // Hardware entry points must begin with a specific sequence:
+    //   S_MOV_B64 S[64:65], 0
+    //   V_NOP
+    //   GLOBAL_PREFETCH_B8 V0, S[64:65] SCOPE:SCOPE_SE TH:TH_LOAD_RT
+    BuildMI(EntryBB, InsertPt, DebugLoc(), TII.get(AMDGPU::S_MOV_B64),
+            AMDGPU::SGPR64_SGPR65)
+        .addImm(0);
+    BuildMI(EntryBB, InsertPt, DebugLoc(), TII.get(AMDGPU::V_NOP_e32));
+    BuildMI(EntryBB, InsertPt, DebugLoc(),
+            TII.get(AMDGPU::GLOBAL_PREFETCH_B8_SADDR))
+        .addReg(AMDGPU::SGPR64_SGPR65)
+        .addReg(AMDGPU::VGPR0, RegState::Undef)
+        .addImm(0)
+        .addImm(CPol::SCOPE_SE | CPol::TH_RT);
+    Modified = true;
   }
 
-  Waitcnt W = decode(MI, IV);
-  // S_WAITCNT_DEPCTR has no soft variant but is simplified like a soft inst.
-  if (IsSoft || Opcode == AMDGPU::S_WAITCNT_DEPCTR)
-    SoftWaits.push_back(W);
-  else
-    CombinedWaits = CombinedWaits.combined(W);
+  return Modified;
+}
+
+/// Inserts `S_SETREG_IMM32_B32 SCHED_MODE` before \p I, setting the scheduling
+/// mode to expert (2) if \p ExpertMode, else to the default (0).
+static void setSchedulingMode(MachineBasicBlock &MBB,
+                              MachineBasicBlock::instr_iterator I,
+                              bool ExpertMode, const SIInstrInfo &TII) {
+  const uint64_t EncodedReg = Hwreg::HwregEncoding::encode(
+      Hwreg::ID_SCHED_MODE, Hwreg::HwregOffset::Default, 2);
+  BuildMI(MBB, I, DebugLoc(), TII.get(AMDGPU::S_SETREG_IMM32_B32))
+      .addImm(ExpertMode ? 2 : 0)
+      .addImm(EncodedReg);
+}
+
+bool insertExpertSchedulingModeChanges(MachineFunction &MF,
+                                       const SIInstrInfo &TII,
+                                       const WaitcntRPOInfo &RPO) {
+  // Collect first: the insertions after calls would otherwise be visited.
+  SmallVector<MachineInstr *, 8> Calls;
+  SmallVector<MachineInstr *, 4> Returns;
+  for (MachineBasicBlock *MBB : RPO) {
+    for (MachineInstr &MI : MBB->instrs()) {
+      // Same order of checks as the old pass: calls first (SIW:2393-2397).
+      if (MI.isCall())
+        Calls.push_back(&MI);
+      else if (isFunctionReturn(MI))
+        Returns.push_back(&MI);
+    }
+  }
+
+  MachineBasicBlock &EntryBB = MF.front();
+  MachineBasicBlock::instr_iterator I = EntryBB.instr_begin();
+  while (I != EntryBB.instr_end() && I->isMetaInstruction())
+    ++I;
+  setSchedulingMode(EntryBB, I, /*ExpertMode=*/true, TII);
+
+  for (MachineInstr *MI : Calls) {
+    MachineBasicBlock &MBB = *MI->getParent();
+    setSchedulingMode(MBB, MI->getIterator(), /*ExpertMode=*/false, TII);
+    setSchedulingMode(MBB, std::next(MI->getIterator()), /*ExpertMode=*/true,
+                      TII);
+  }
+
+  for (MachineInstr *MI : Returns)
+    setSchedulingMode(*MI->getParent(), MI->getIterator(),
+                      /*ExpertMode=*/false, TII);
+
+  return true;
 }
 
 } // namespace AMDGPU

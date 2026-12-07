@@ -40,6 +40,31 @@ namespace AMDGPU {
 // Instruction Helpers
 //===----------------------------------------------------------------------===//
 
+/// \returns true if \p MI is S_ENDPGM or S_ENDPGM_SAVED.
+bool isEndPgm(const MachineInstr &MI);
+
+/// \returns true if \p MI returns from the function, i.e. everything but the
+/// stores must be resolved before it (SIW:2331-2334).
+bool isFunctionReturn(const MachineInstr &MI);
+
+/// \returns true if \p MI accesses VMEM
+bool isVmemAccess(const SIInstrInfo &TII, const MachineInstr &MI);
+
+/// \returns true if \p ST supports point sample acceleration and \p MI is an
+/// image instruction it may be applied to. Whether it is actually applied is
+/// decided by the hardware, so this is conservative.
+bool mayUsePointSampleAccel(const GCNSubtarget &ST, const MachineInstr &MI);
+
+/// \returns true if the first non-meta instruction at or after \p It is
+/// S_ENDPGM, continuing into the next blocks in layout order when the end of
+/// \p MBB is reached.
+bool isNextNonMetaEndpgm(MachineBasicBlock &MBB,
+                         MachineBasicBlock::instr_iterator It);
+
+//===----------------------------------------------------------------------===//
+// Wait Instructions
+//===----------------------------------------------------------------------===//
+
 /// \returns true if \p MI is a wait instruction this pass reasons about and
 /// may rewrite. S_WAITCNT_DEPCTR only qualifies if \p IsExpertMode: outside of
 /// expert scheduling mode, its VA_VDST and VM_VSRC fields are not tracked by
@@ -70,15 +95,175 @@ MachineBasicBlock::instr_iterator
 getPrecedingWaitsBegin(MachineBasicBlock &MBB,
                        MachineBasicBlock::instr_iterator It, bool IsExpertMode);
 
-/// \returns true if \p MI is S_ENDPGM or S_ENDPGM_SAVED.
-bool isEndPgm(const MachineInstr &MI);
+/// The decoded preceding waits of an instruction (see getPrecedingWaitsBegin),
+/// accumulated while walking a block.
+struct PrecedingWaits {
+  Waitcnt CombinedWaits;
+  SmallVector<Waitcnt> SoftWaits;
+  /// Operands of the WAIT_ASYNCMARK instructions, in program order.
+  SmallVector<unsigned, 1> AsyncMarkWaits;
+  bool SeenLDSDirectWait = false;
+
+  /// Add a wait instr \p MI, decoded for ISA version \p IV.
+  void add(MachineInstr &MI, const IsaVersion &IV);
+};
 
 /// \returns \p W with both VA_VDST_RD and VA_VDST_WR set to the stricter of
 /// the two.
 Waitcnt mergeVaVdst(Waitcnt W);
 
-/// \returns true if \p MI accesses VMEM
-bool isVmemAccess(const SIInstrInfo &TII, const MachineInstr &MI);
+//===----------------------------------------------------------------------===//
+// Register and Memory Dependencies
+//===----------------------------------------------------------------------===//
+
+/// \returns true if registers \p A and \p B overlap and can carry a
+/// dependency. Registers outside of allocatable classes (e.g. EXEC, M0) never
+/// do. SCC is the only exception: it only overlaps with itself.
+bool trackedRegsOverlap(const SIRegisterInfo &TRI, MCRegister A, MCRegister B);
+
+/// Sets \p RegUnits to the sorted and unique register units of the records of
+/// \p MI on counter \p T (see \ref EventTracker::record): the register units
+/// of the operands that \p MI makes dependent on the completion of its event
+/// on \p T, for registers that can carry a dependency (see
+/// \ref trackedRegsOverlap). SCC is tracked with its register unit like any
+/// other register, which is fine as it only overlaps itself.
+///
+/// The register units are a function of (\p MI, \p T) only, and match the
+/// register units of \ref DependencyQuery, so that a dependency on a register
+/// is a cache lookup (see \ref EventTracker::getWaitValueForYoungest).
+void getTrackedRegUnits(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
+                        const MachineRegisterInfo &MRI, const MachineInstr &MI,
+                        InstCounterType T,
+                        SmallVectorImpl<MCRegUnit> &RegUnits);
+
+/// Sets \p RegUnits to the sorted and unique register units of the callee
+/// address of \p Call and, if the callee is a register, its saved return
+/// address: the registers whose pending SMEM writes \p Call must wait for
+/// (WAW, SIW:2400-2410). Only explicit defs carry scores in the old pass
+/// (SIW:1020-1027), like the register units of records. Empty if the callee is
+/// not a register.
+void getCallAddrRegUnits(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
+                         const MachineInstr &Call,
+                         SmallVectorImpl<MCRegUnit> &RegUnits);
+
+/// Per-function cache of \ref getTrackedRegUnits, which is a pure function of
+/// (MI, counter). The arrays it returns are owned by this object and stay
+/// valid for as long as it lives, so they can be stored in records of an
+/// \ref EventTracker (see \ref EventTracker::record). The same (MI, counter)
+/// always returns the same array.
+///
+/// The MachineInstrs must not be modified (or deleted) while the cache is in
+/// use.
+class TrackedRegUnitsCache {
+public:
+  TrackedRegUnitsCache(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
+                       const MachineRegisterInfo &MRI)
+      : TII(TII), TRI(TRI), MRI(MRI) {}
+
+  /// \returns the sorted and unique register units of the records of \p MI on
+  /// counter \p T. See \ref getTrackedRegUnits.
+  ArrayRef<MCRegUnit> getRegUnits(const MachineInstr &MI, InstCounterType T);
+
+private:
+  const SIInstrInfo &TII;
+  const SIRegisterInfo &TRI;
+  const MachineRegisterInfo &MRI;
+
+  DenseMap<std::pair<const MachineInstr *, InstCounterType>,
+           ArrayRef<MCRegUnit>>
+      Cache;
+  BumpPtrAllocator Alloc;
+};
+
+/// \returns true if the sorted ranges \p A and \p B have a register unit in
+/// common.
+bool regUnitsOverlap(ArrayRef<MCRegUnit> A, ArrayRef<MCRegUnit> B);
+
+/// \returns true if the pending VGPR write of \p P lands in order with the
+/// VGPR write of \p MI, so that \p MI needs no WAW wait for it. If \p P does
+/// not only update VM_CNT (i.e. FLAT), its write is assumed to be in order,
+/// like in the old pass. This is an unverified assumption.
+/// \pre \p MI writes VGPRs and only updates VM_CNT, and the target writes
+/// VGPRs in order.
+bool isInOrderVGPRWrite(const GCNSubtarget &ST, const MachineInstr &MI,
+                        const MachineInstr &P);
+
+/// Per-(MI, counter) dependency check inputs that don't depend on the
+/// record being checked, nor on the state. This is computed once (see
+/// \ref computeFor) and then matched against the counter's timeline.
+///
+/// The registers of MI that could conflict with an in-flight event on the
+/// counter are stored as sorted, unique register units (see
+/// \ref getTrackedRegUnits), in one of the *Units fields depending on which
+/// records they are checked against. Only registers in an allocatable class,
+/// and SCC, are stored.
+struct DependencyQuery {
+  /// Registers checked against every record.
+  SmallVector<MCRegUnit, 16> AlwaysUnits;
+  /// VGPR defs on LOAD_CNT, SAMPLE_CNT and BVH_CNT, when MI only updates
+  /// VM_CNT and the target writes VGPRs in order. They are only checked
+  /// against records whose VGPR write is not in order with MI's write (see
+  /// \ref isInOrderVGPRWrite). Otherwise, VGPR defs on these counters are in
+  /// \ref AlwaysUnits.
+  SmallVector<MCRegUnit, 4> UnlessInOrderWriteUnits;
+  /// VGPR uses on EXP_CNT. They are only checked against records of kind
+  /// EXP_LDS_ACCESS, i.e. LDS direct and parameter loads (LDSDIR).
+  /// This is more precise than the old pass, which waits on any EXP_CNT
+  /// event of the register once an LDSDIR load is pending (SIW:2521-2525).
+  /// Only LDSDIR loads write a register asynchronously: every other EXP_CNT
+  /// event locks registers that it reads, which is RAR for a use.
+  SmallVector<MCRegUnit, 4> LDSDirOnlyUnits;
+  /// MI may access LDS written by a pending LDS DMA (LOAD_CNT only).
+  /// Conservative approximation used to avoid doing AA checks when they are
+  /// clearly not needed.
+  bool MayDependOnLDSDMA = false;
+  /// MI may store to an address read by a pending SMEM load (SMEM counter
+  /// only). Conservative in the same way as \ref MayDependOnLDSDMA.
+  bool MayDependOnSMEMLoad = false;
+
+  /// \returns the query of \p MI on counter \p IC.
+  ///
+  /// This is a pure function of its arguments: the result stays valid for as
+  /// long as \p MI and the MIR it refers to are not modified.
+  ///
+  /// \param IsExpertMode, IsTgSplit See \ref getEventsFor.
+  static DependencyQuery computeFor(const MachineInstr &MI,
+                                    const AMDGPUInstCounter &IC,
+                                    const GCNSubtarget &ST, bool IsExpertMode,
+                                    bool IsTgSplit);
+
+  /// \returns true if there are register checks that apply to records of
+  /// every kind, i.e. other than \ref LDSDirOnlyUnits.
+  bool hasRegChecks() const {
+    return !AlwaysUnits.empty() || !UnlessInOrderWriteUnits.empty();
+  }
+  bool hasMemChecks() const { return MayDependOnLDSDMA || MayDependOnSMEMLoad; }
+
+  /// \returns false if no record of the counter can match, given the events
+  /// \p Pending on the counter.
+  bool canMatch(HWEvents Pending) const {
+    return hasRegChecks() || hasMemChecks() ||
+           (!LDSDirOnlyUnits.empty() &&
+            Pending.contains(HWEvents::EXP_LDS_ACCESS));
+  }
+};
+
+/// \returns true if \p MI may access LDS memory written by the LDS DMA
+/// instruction \p DMA. Only LDS and flat memory operands of \p MI are
+/// considered. A memory operand without an IR value or alias info is assumed
+/// to alias. Instructions without memory operands are assumed not to access
+/// LDS.
+bool mayAccessLDSWrittenByDMA(AAResults *AA, const MachineInstr &MI,
+                              const MachineInstr &DMA);
+
+/// \returns true if a store memory operand of \p MI refers to the same IR
+/// value as a non-invariant load memory operand of \p Load. Two operands
+/// without an IR value are considered the same.
+bool mayStoreToLoadedAddress(const MachineInstr &MI, const MachineInstr &Load);
+
+//===----------------------------------------------------------------------===//
+// Async Marks
+//===----------------------------------------------------------------------===//
 
 /// \returns true if the event of \p MI on \p T is an asynchronous operation
 /// that the next ASYNCMARK covers: tensor operations on TENSOR_CNT, and async
@@ -146,279 +331,6 @@ struct AsyncMarkState {
   bool isDead(const EventTracker &ET) const;
 };
 
-/// Erases the soft S_WAIT_XCNT right before an atomic RMW in \p MBB if an
-/// earlier atomic RMW of the same sequence already has one.
-/// \param IsTgSplit whether threadgroup split mode is enabled.
-/// \returns true if \p MBB changed.
-bool removeRedundantSoftXcnts(MachineBasicBlock &MBB, const SIInstrInfo &TII,
-                              bool IsTgSplit);
-
-/// \returns true if the first non-meta instruction at or after \p It is
-/// S_ENDPGM, continuing into the next blocks in layout order when the end of
-/// \p MBB is reached.
-bool isNextNonMetaEndpgm(MachineBasicBlock &MBB,
-                         MachineBasicBlock::instr_iterator It);
-
-//===----------------------------------------------------------------------===//
-// Register and memory dependency helpers
-//===----------------------------------------------------------------------===//
-
-/// \returns true if registers \p A and \p B overlap and can carry a
-/// dependency. Registers outside of allocatable classes (e.g. EXEC, M0) never
-/// do. SCC is the only exception: it only overlaps with itself.
-bool trackedRegsOverlap(const SIRegisterInfo &TRI, MCRegister A, MCRegister B);
-
-/// Sets \p RegUnits to the sorted and unique register units of the records of
-/// \p MI on counter \p T (see \ref EventTracker::record): the register units
-/// of the operands that \p MI makes dependent on the completion of its event
-/// on \p T, for registers that can carry a dependency (see
-/// \ref trackedRegsOverlap). SCC is tracked with its register unit like any
-/// other register, which is fine as it only overlaps itself.
-///
-/// The register units are a function of (\p MI, \p T) only, and match the
-/// register units of \ref DependencyQuery, so that a dependency on a register
-/// is a cache lookup (see \ref EventTracker::getWaitValueForYoungest).
-void getTrackedRegUnits(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
-                        const MachineRegisterInfo &MRI, const MachineInstr &MI,
-                        InstCounterType T,
-                        SmallVectorImpl<MCRegUnit> &RegUnits);
-
-/// Sets \p RegUnits to the sorted and unique register units of the callee
-/// address of \p Call and, if the callee is a register, its saved return
-/// address: the registers whose pending SMEM writes \p Call must wait for
-/// (WAW, SIW:2400-2410). Only explicit defs carry scores in the old pass
-/// (SIW:1020-1027), like the register units of records. Empty if the callee is
-/// not a register.
-void getCallAddrRegUnits(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
-                         const MachineInstr &Call,
-                         SmallVectorImpl<MCRegUnit> &RegUnits);
-
-/// Per-function cache of \ref getTrackedRegUnits, which is a pure function of
-/// (MI, counter). The arrays it returns are owned by this object and stay
-/// valid for as long as it lives, so they can be stored in records of an
-/// \ref EventTracker (see \ref EventTracker::record). The same (MI, counter)
-/// always returns the same array.
-///
-/// The MachineInstrs must not be modified (or deleted) while the cache is in
-/// use.
-class TrackedRegUnitsCache {
-public:
-  TrackedRegUnitsCache(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
-                       const MachineRegisterInfo &MRI)
-      : TII(TII), TRI(TRI), MRI(MRI) {}
-
-  /// \returns the sorted and unique register units of the records of \p MI on
-  /// counter \p T. See \ref getTrackedRegUnits.
-  ArrayRef<MCRegUnit> getRegUnits(const MachineInstr &MI, InstCounterType T);
-
-private:
-  const SIInstrInfo &TII;
-  const SIRegisterInfo &TRI;
-  const MachineRegisterInfo &MRI;
-
-  DenseMap<std::pair<const MachineInstr *, InstCounterType>,
-           ArrayRef<MCRegUnit>>
-      Cache;
-  BumpPtrAllocator Alloc;
-};
-
-/// \returns true if the sorted ranges \p A and \p B have a register unit in
-/// common.
-bool regUnitsOverlap(ArrayRef<MCRegUnit> A, ArrayRef<MCRegUnit> B);
-
-/// Per-(MI, counter) dependency check inputs that don't depend on the
-/// record being checked, nor on the state. This is computed once (see
-/// \ref computeFor) and then matched against the counter's timeline.
-///
-/// The registers of MI that could conflict with an in-flight event on the
-/// counter are stored as sorted, unique register units (see
-/// \ref getTrackedRegUnits), in one of the *Units fields depending on which
-/// records they are checked against. Only registers in an allocatable class,
-/// and SCC, are stored.
-struct DependencyQuery {
-  /// Registers checked against every record.
-  SmallVector<MCRegUnit, 16> AlwaysUnits;
-  /// VGPR defs on LOAD_CNT, SAMPLE_CNT and BVH_CNT, when MI only updates
-  /// VM_CNT and the target writes VGPRs in order. They are only checked
-  /// against records whose VGPR write is not in order with MI's write (see
-  /// \ref isInOrderVGPRWrite). Otherwise, VGPR defs on these counters are in
-  /// \ref AlwaysUnits.
-  SmallVector<MCRegUnit, 4> UnlessInOrderWriteUnits;
-  /// VGPR uses on EXP_CNT. They are only checked against records of kind
-  /// EXP_LDS_ACCESS, i.e. LDS direct and parameter loads (LDSDIR).
-  /// This is more precise than the old pass, which waits on any EXP_CNT
-  /// event of the register once an LDSDIR load is pending (SIW:2521-2525).
-  /// Only LDSDIR loads write a register asynchronously: every other EXP_CNT
-  /// event locks registers that it reads, which is RAR for a use.
-  SmallVector<MCRegUnit, 4> LDSDirOnlyUnits;
-  /// MI may access LDS written by a pending LDS DMA (LOAD_CNT only).
-  /// Conservative approximation used to avoid doing AA checks when they are
-  /// clearly not needed.
-  bool MayDependOnLDSDMA = false;
-  /// MI may store to an address read by a pending SMEM load (SMEM counter
-  /// only). Conservative in the same way as \ref MayDependOnLDSDMA.
-  bool MayDependOnSMEMLoad = false;
-
-  /// \returns the query of \p MI on counter \p IC.
-  ///
-  /// This is a pure function of its arguments: the result stays valid for as
-  /// long as \p MI and the MIR it refers to are not modified.
-  ///
-  /// \param IsExpertMode, IsTgSplit See \ref getEventsFor.
-  static DependencyQuery computeFor(const MachineInstr &MI,
-                                    const AMDGPUInstCounter &IC,
-                                    const GCNSubtarget &ST, bool IsExpertMode,
-                                    bool IsTgSplit);
-
-  /// \returns true if there are register checks that apply to records of
-  /// every kind, i.e. other than \ref LDSDirOnlyUnits.
-  bool hasRegChecks() const {
-    return !AlwaysUnits.empty() || !UnlessInOrderWriteUnits.empty();
-  }
-  bool hasMemChecks() const { return MayDependOnLDSDMA || MayDependOnSMEMLoad; }
-
-  /// \returns false if no record of the counter can match, given the events
-  /// \p Pending on the counter.
-  bool canMatch(HWEvents Pending) const {
-    return hasRegChecks() || hasMemChecks() ||
-           (!LDSDirOnlyUnits.empty() &&
-            Pending.contains(HWEvents::EXP_LDS_ACCESS));
-  }
-};
-
-/// \returns true if the records of \p MI must be kept by
-/// \ref EventTracker::doCompaction (the IsUnique flag of
-/// \ref EventTracker::record), even when younger records with the same
-/// register units and kind shadow them.
-///
-/// Compaction assumes that records are only queried by (register unit, kind).
-/// Every query that inspects the MachineInstr of a record must therefore be
-/// covered here:
-///  - LDS DMA writes and SMEM loads: memory dependencies (alias checks).
-///  - FLAT accesses that may hit both VMEM and LDS, on targets without
-///    \ref GCNSubtarget::hasFlatLgkmVMemCountInOrder: they force waits on
-///    LOAD_CNT and DS_CNT to 0 while pending.
-///  - Instructions that may use point sample acceleration: whether a VGPR
-///    write is in order depends on it (see \ref isInOrderVGPRWrite).
-///  - Barrier signals that write SCC: an S_BARRIER_WAIT removes the ones on
-///    its barrier, which is identified by the MachineInstr.
-bool recordNeedsIdentity(const GCNSubtarget &ST, const MachineInstr &MI,
-                         bool IsTgSplit);
-
-/// \returns true if the pending VGPR write of \p P lands in order with the
-/// VGPR write of \p MI, so that \p MI needs no WAW wait for it. If \p P does
-/// not only update VM_CNT (i.e. FLAT), its write is assumed to be in order,
-/// like in the old pass. This is an unverified assumption.
-/// \pre \p MI writes VGPRs and only updates VM_CNT, and the target writes
-/// VGPRs in order.
-bool isInOrderVGPRWrite(const GCNSubtarget &ST, const MachineInstr &MI,
-                        const MachineInstr &P);
-
-/// \returns true if \p MI may access LDS memory written by the LDS DMA
-/// instruction \p DMA. Only LDS and flat memory operands of \p MI are
-/// considered. A memory operand without an IR value or alias info is assumed
-/// to alias. Instructions without memory operands are assumed not to access
-/// LDS.
-bool mayAccessLDSWrittenByDMA(AAResults *AA, const MachineInstr &MI,
-                              const MachineInstr &DMA);
-
-/// \returns true if a store memory operand of \p MI refers to the same IR
-/// value as a non-invariant load memory operand of \p Load. Two operands
-/// without an IR value are considered the same.
-bool mayStoreToLoadedAddress(const MachineInstr &MI, const MachineInstr &Load);
-
-//===----------------------------------------------------------------------===//
-// AsyncMarks State and Helpers
-//===----------------------------------------------------------------------===//
-
-//===----------------------------------------------------------------------===//
-// Misc. Transforms and Utils
-//===----------------------------------------------------------------------===//
-
-/// Decides where the "vccz recompute" workaround is needed.
-///
-/// There are two reasons why vccz (the hardware "vcc == 0" bit read by
-/// S_CBRANCH_VCCZ/VCCNZ) might be stale; see
-/// \ref GCNSubtarget::hasReadVCCZBug() and
-/// \ref GCNSubtarget::partialVCCWritesUpdateVCCZ():
-///  i.  CI/SI hardware bug: an SMEM load may complete and corrupt vccz at any
-///      time. Before a vccz read, all pending SMEM must be waited for (handled
-///      by the solver) and vccz recomputed.
-///  ii. On targets before GFX10, a partial write to vcc (VCC_LO or VCC_HI) does
-///      not update vccz. No wait is needed, only the recompute.
-/// Recomputing is done by writing vcc back to itself (see \ref
-/// emitVCCZRecompute).
-///
-/// Usage: create one tracker per basic block walk and call visit() on every
-/// instruction of the block, in order, that is neither a wait nor a meta
-/// instruction. The tracker only carries intra-block state.
-/// It starts every block assuming vccz may be stale (a predecessor may have
-/// written vcc and then issued an SMEM load), so there is nothing to join
-/// across blocks and no fixpoint concern: the result is a pure function of the
-/// block's instructions plus, for the bug (i) half, "is an SMEM pending".
-class VCCZRecomputeTracker {
-public:
-  VCCZRecomputeTracker(const GCNSubtarget &ST, const SIInstrInfo &TII);
-
-  /// Updates the tracked state for \p MI.
-  /// \param MI the MachineInstr
-  /// \param HasPendingSMEM True if there is an outstanding SMEM_ACCESS event.
-  /// \pre this assumes \p MI has already been analyzed, so if \p MI is the one
-  /// to cause the SMEM_ACCESS event, it should set \p HasPendingSMEM.
-  /// \returns true if a vccz recompute must be emitted right before \p MI,
-  bool visit(const MachineInstr &MI, bool HasPendingSMEM);
-
-private:
-  const SIInstrInfo &TII;
-  bool VCCZCorruptionBug;
-  bool VCCZNotUpdatedByPartialWrites;
-  bool MustRecomputeVCCZ = true;
-};
-
-/// Emits the vccz recompute (`vcc = S_MOV vcc`, with the wave-size appropriate
-/// opcode) right before \p InsertBefore. Any write to vcc updates vccz, so
-/// writing back the value just read restores it.
-void emitVCCZRecompute(MachineBasicBlock &MBB,
-                       MachineBasicBlock::instr_iterator InsertBefore,
-                       const GCNSubtarget &ST, const SIInstrInfo &TII,
-                       const SIRegisterInfo &TRI);
-
-/// Inserts S_DCACHE_WB before every S_ENDPGM / SI_RETURN_TO_EPILOG of \p MF
-/// that is not already preceded (in its block) by one, if \p MF contains
-/// scalar stores. Scalar stores are written to the scalar cache, which must be
-/// flushed before the wave terminates, or the next wave reusing the same
-/// scratch memory can be clobbered.
-/// \returns true if the MIR was modified.
-bool insertScalarStoreCacheFlushes(MachineFunction &MF, const GCNSubtarget &ST,
-                                   const SIInstrInfo &TII);
-
-/// How VGPRs are released before the wave ends (see \ref getVGPRDeallocMode).
-enum class VGPRDeallocMode {
-  /// Nothing is emitted.
-  None,
-  /// Dynamic VGPR mode: `S_ALLOC_VGPR 0` before every S_ENDPGM(_SAVED).
-  Dynamic,
-  /// `S_SENDMSG dealloc_vgprs` (preceded by `S_NOP 0` if the target requires
-  /// it) before the S_ENDPGM(_SAVED) that are safe.
-  Message,
-};
-
-/// \returns How \p MF releases its VGPRs before S_ENDPGM.
-VGPRDeallocMode getVGPRDeallocMode(const MachineFunction &MF,
-                                   const GCNSubtarget &ST,
-                                   const SIRegisterInfo &TRI, bool OptNone);
-
-/// Emits the VGPR release for the S_ENDPGM(_SAVED) \p EndPgm, right before it.
-/// \param EndPgm The S_ENDPGM instruction.
-/// \param Mode The dealloc mode provided by \ref getVGPRDeallocMode
-/// \param SafeToMessage Whether sending the dealloc message is safe at \p
-///                      EndPgm (no scratch stores outstanding, but some stores
-///                      in flight). Only consulted in message mode.
-/// \returns true if something was emitted.
-bool emitVGPRDealloc(MachineInstr &EndPgm, VGPRDeallocMode Mode,
-                     bool SafeToMessage, const GCNSubtarget &ST,
-                     const SIInstrInfo &TII);
-
 //===----------------------------------------------------------------------===//
 // Solver Utils
 //===----------------------------------------------------------------------===//
@@ -477,22 +389,6 @@ private:
   DenseMap<const MachineBasicBlock *, BasicBlockSolution> Blocks;
 };
 
-/// \returns true if \p MI returns from the function, i.e. everything but the
-/// stores must be resolved before it (SIW:2331-2334).
-bool isFunctionReturn(const MachineInstr &MI);
-
-/// Emits the required prologue of the entry function \p MF, at the very start
-/// of its entry block, in this order (SIW:3715-3748):
-///  - With XNACK and X_CNT: set REPLAY_MODE (MODE[25]) to 1, enabling
-///    multi-group XNACK replay. The X_CNT waits assume this mode.
-///  - If \ref GCNSubtarget::hasRequiresInitialUnclausedVmem: the
-///    `S_MOV_B64 s[64:65], 0` / `V_NOP` / `GLOBAL_PREFETCH_B8` sequence that
-///    hardware entry points must begin with.
-/// \p MF must be an entry function.
-/// \returns true if the MIR was modified.
-bool insertEntryFunctionPrologue(MachineFunction &MF, const GCNSubtarget &ST,
-                                 const SIInstrInfo &TII);
-
 //===----------------------------------------------------------------------===//
 // Reverse Post-Order Utilities
 //
@@ -532,21 +428,6 @@ private:
   DenseSet<MachineBasicBlock *> RetreatingBlocks;
 };
 
-/// Emits the scheduling mode changes of expert scheduling mode (SIW:3661-3680):
-/// SCHED_MODE is set to 2 (expert) at the entry of \p MF, after the leading
-/// meta instructions, and to 0 around every call and before every return (see
-/// \ref isFunctionReturn), so that calls between functions with different
-/// expert scheduling settings are possible.
-///
-/// This runs after the waits are emitted, so that the changes before a call or
-/// return land between its waits and itself, and the change at the entry lands
-/// before the entry waits. Only the blocks of \p RPO (the reachable ones) are
-/// visited.
-/// \returns true if the MIR was modified.
-bool insertExpertSchedulingModeChanges(MachineFunction &MF,
-                                       const SIInstrInfo &TII,
-                                       const WaitcntRPOInfo &RPO);
-
 /// Using the information provided by WaitcntRPOInfo, this class implements a
 /// smart reverse post order worklist.
 ///
@@ -565,6 +446,10 @@ private:
   const WaitcntRPOInfo &RPO;
   BitVector Worklist;
 };
+
+//===----------------------------------------------------------------------===//
+// Loop Utils
+//===----------------------------------------------------------------------===//
 
 /// This class wraps around MachineLoopInfo and exposes all the information that
 /// may be needed by the solver when dealing with loop pre-headers.
@@ -598,18 +483,131 @@ private:
   DenseMap<const MachineLoop *, Entry> Entries;
 };
 
-/// The decoded preceding waits of an instruction (see getPrecedingWaitsBegin),
-/// accumulated while walking a block.
-struct PrecedingWaits {
-  Waitcnt CombinedWaits;
-  SmallVector<Waitcnt> SoftWaits;
-  /// Operands of the WAIT_ASYNCMARK instructions, in program order.
-  SmallVector<unsigned, 1> AsyncMarkWaits;
-  bool SeenLDSDirectWait = false;
+//===----------------------------------------------------------------------===//
+// VCCZ Utils
+//===----------------------------------------------------------------------===//
 
-  /// Add a wait instr \p MI, decoded for ISA version \p IV.
-  void add(MachineInstr &MI, const IsaVersion &IV);
+/// Decides where the "vccz recompute" workaround is needed.
+///
+/// There are two reasons why vccz (the hardware "vcc == 0" bit read by
+/// S_CBRANCH_VCCZ/VCCNZ) might be stale; see
+/// \ref GCNSubtarget::hasReadVCCZBug() and
+/// \ref GCNSubtarget::partialVCCWritesUpdateVCCZ():
+///  i.  CI/SI hardware bug: an SMEM load may complete and corrupt vccz at any
+///      time. Before a vccz read, all pending SMEM must be waited for (handled
+///      by the solver) and vccz recomputed.
+///  ii. On targets before GFX10, a partial write to vcc (VCC_LO or VCC_HI) does
+///      not update vccz. No wait is needed, only the recompute.
+/// Recomputing is done by writing vcc back to itself (see \ref
+/// emitVCCZRecompute).
+///
+/// Usage: create one tracker per basic block walk and call visit() on every
+/// instruction of the block, in order, that is neither a wait nor a meta
+/// instruction. The tracker only carries intra-block state.
+/// It starts every block assuming vccz may be stale (a predecessor may have
+/// written vcc and then issued an SMEM load), so there is nothing to join
+/// across blocks and no fixpoint concern: the result is a pure function of the
+/// block's instructions plus, for the bug (i) half, "is an SMEM pending".
+class VCCZRecomputeTracker {
+public:
+  VCCZRecomputeTracker(const GCNSubtarget &ST, const SIInstrInfo &TII);
+
+  /// Updates the tracked state for \p MI.
+  /// \param MI the MachineInstr
+  /// \param HasPendingSMEM True if there is an outstanding SMEM_ACCESS event.
+  /// \pre this assumes \p MI has already been analyzed, so if \p MI is the one
+  /// to cause the SMEM_ACCESS event, it should set \p HasPendingSMEM.
+  /// \returns true if a vccz recompute must be emitted right before \p MI,
+  bool visit(const MachineInstr &MI, bool HasPendingSMEM);
+
+private:
+  const SIInstrInfo &TII;
+  bool VCCZCorruptionBug;
+  bool VCCZNotUpdatedByPartialWrites;
+  bool MustRecomputeVCCZ = true;
 };
+
+/// Emits the vccz recompute (`vcc = S_MOV vcc`, with the wave-size appropriate
+/// opcode) right before \p InsertBefore. Any write to vcc updates vccz, so
+/// writing back the value just read restores it.
+void emitVCCZRecompute(MachineBasicBlock &MBB,
+                       MachineBasicBlock::instr_iterator InsertBefore,
+                       const GCNSubtarget &ST, const SIInstrInfo &TII,
+                       const SIRegisterInfo &TRI);
+
+//===----------------------------------------------------------------------===//
+// Function-Level Transforms
+//===----------------------------------------------------------------------===//
+
+/// Erases the soft S_WAIT_XCNT right before an atomic RMW in \p MBB if an
+/// earlier atomic RMW of the same sequence already has one.
+/// \param IsTgSplit whether threadgroup split mode is enabled.
+/// \returns true if \p MBB changed.
+bool removeRedundantSoftXcnts(MachineBasicBlock &MBB, const SIInstrInfo &TII,
+                              bool IsTgSplit);
+
+/// Inserts S_DCACHE_WB before every S_ENDPGM / SI_RETURN_TO_EPILOG of \p MF
+/// that is not already preceded (in its block) by one, if \p MF contains
+/// scalar stores. Scalar stores are written to the scalar cache, which must be
+/// flushed before the wave terminates, or the next wave reusing the same
+/// scratch memory can be clobbered.
+/// \returns true if the MIR was modified.
+bool insertScalarStoreCacheFlushes(MachineFunction &MF, const GCNSubtarget &ST,
+                                   const SIInstrInfo &TII);
+
+/// How VGPRs are released before the wave ends (see \ref getVGPRDeallocMode).
+enum class VGPRDeallocMode {
+  /// Nothing is emitted.
+  None,
+  /// Dynamic VGPR mode: `S_ALLOC_VGPR 0` before every S_ENDPGM(_SAVED).
+  Dynamic,
+  /// `S_SENDMSG dealloc_vgprs` (preceded by `S_NOP 0` if the target requires
+  /// it) before the S_ENDPGM(_SAVED) that are safe.
+  Message,
+};
+
+/// \returns How \p MF releases its VGPRs before S_ENDPGM.
+VGPRDeallocMode getVGPRDeallocMode(const MachineFunction &MF,
+                                   const GCNSubtarget &ST,
+                                   const SIRegisterInfo &TRI, bool OptNone);
+
+/// Emits the VGPR release for the S_ENDPGM(_SAVED) \p EndPgm, right before it.
+/// \param EndPgm The S_ENDPGM instruction.
+/// \param Mode The dealloc mode provided by \ref getVGPRDeallocMode
+/// \param SafeToMessage Whether sending the dealloc message is safe at \p
+///                      EndPgm (no scratch stores outstanding, but some stores
+///                      in flight). Only consulted in message mode.
+/// \returns true if something was emitted.
+bool emitVGPRDealloc(MachineInstr &EndPgm, VGPRDeallocMode Mode,
+                     bool SafeToMessage, const GCNSubtarget &ST,
+                     const SIInstrInfo &TII);
+
+/// Emits the required prologue of the entry function \p MF, at the very start
+/// of its entry block, in this order (SIW:3715-3748):
+///  - With XNACK and X_CNT: set REPLAY_MODE (MODE[25]) to 1, enabling
+///    multi-group XNACK replay. The X_CNT waits assume this mode.
+///  - If \ref GCNSubtarget::hasRequiresInitialUnclausedVmem: the
+///    `S_MOV_B64 s[64:65], 0` / `V_NOP` / `GLOBAL_PREFETCH_B8` sequence that
+///    hardware entry points must begin with.
+/// \p MF must be an entry function.
+/// \returns true if the MIR was modified.
+bool insertEntryFunctionPrologue(MachineFunction &MF, const GCNSubtarget &ST,
+                                 const SIInstrInfo &TII);
+
+/// Emits the scheduling mode changes of expert scheduling mode (SIW:3661-3680):
+/// SCHED_MODE is set to 2 (expert) at the entry of \p MF, after the leading
+/// meta instructions, and to 0 around every call and before every return (see
+/// \ref isFunctionReturn), so that calls between functions with different
+/// expert scheduling settings are possible.
+///
+/// This runs after the waits are emitted, so that the changes before a call or
+/// return land between its waits and itself, and the change at the entry lands
+/// before the entry waits. Only the blocks of \p RPO (the reachable ones) are
+/// visited.
+/// \returns true if the MIR was modified.
+bool insertExpertSchedulingModeChanges(MachineFunction &MF,
+                                       const SIInstrInfo &TII,
+                                       const WaitcntRPOInfo &RPO);
 
 } // namespace AMDGPU
 } // namespace llvm
