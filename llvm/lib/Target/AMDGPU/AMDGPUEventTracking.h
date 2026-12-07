@@ -23,8 +23,9 @@
 ///     Driven by the client during an RPO dataflow analysis:
 ///     \ref EventTracker::enterBlock merges predecessor state,
 ///     \ref EventTracker::record appends new events (which implicitly ages
-///     all pre-existing events), and \ref EventTracker::drain removes events
-///     that are guaranteed to have completed after a wait.
+///     all pre-existing events), \ref EventTracker::drain removes events
+///     that are guaranteed to have completed after a wait, and
+///     \ref EventTracker::exitBlock compacts the timeline.
 ///
 /// Wait values are not stored directly. Each counter has a monotonic clock
 /// that advances by the increment of each recorded event, and each record
@@ -60,8 +61,6 @@
 ///         - Need deep copy op which is ugly.
 ///
 /// Current short term FIXMEs to do:
-///   - Update docs; API should clearly document the contract enforced by
-///     "doCompaction()".
 ///   - Improve API a bit:
 ///     - Add a "Context" object that needs to be overriden by the client.
 ///       - Unique the (MI, Kind, RU) pair into a single pointer
@@ -73,9 +72,8 @@
 ///        a RU and/or a Kind; allows looking at divergent code.
 
 /// Then one of:
-///     - Make timeline iteration only look at unique insts
-///       (+ rename unique to something like "preserves identity", maybe part
-///       of a "policy" thing).
+///     - Make timeline iteration only look at persistent insts
+///       (maybe part of a "policy" thing).
 ///     - Shift to fully keyed tracker, so that the Kind/RU are just part of a
 ///       payload of keys on each record. Leans things out a bit I think, but
 ///       slightly more complex. Check state of code once all previous fixes are
@@ -111,13 +109,14 @@ namespace et_detail {
 
 /// Storage structure for individual records of events in the EventTracker.
 struct RecordImpl {
-  RecordImpl(MachineInstr &MI, bool IsUnique, SingleHWEvent Kind,
+  RecordImpl(MachineInstr &MI, bool IsPersistent, SingleHWEvent Kind,
              uint32_t Stamp, ArrayRef<MCRegUnit> RegUnits)
-      : MI(&MI), IsUnique(IsUnique), Kind(Kind), Stamp(Stamp),
+      : MI(&MI), IsPersistent(IsPersistent), Kind(Kind), Stamp(Stamp),
         RegUnits(RegUnits) {}
 
   MachineInstr *MI = nullptr;
-  bool IsUnique;
+  /// See \ref EventTracker::record.
+  bool IsPersistent;
   SingleHWEvent Kind;
 
   /// Value of the owning \ref CounterData::Clock when this record was
@@ -254,10 +253,15 @@ class EventTrackerRebaser;
 /// It is intended to be used during a reverse postorder dataflow analysis of a
 /// function. The expected usage pattern is to call
 /// \ref EventTracker::enterBlock, then visit the MBB in instruction order, call
-/// \ref EventTracker::record whenever an interesting event occurs, and call
-/// \ref EventTracker::drain whenever a wait on a counter is performed.
+/// \ref EventTracker::record whenever an interesting event occurs, call
+/// \ref EventTracker::drain whenever a wait on a counter is performed, and
+/// finally call \ref EventTracker::exitBlock.
 /// In between those operations, the user of the class can use all other methods
 /// to query the current state of a counter, iterate its timeline, etc.
+///
+/// Records can only be added or removed between \ref EventTracker::enterBlock
+/// and \ref EventTracker::exitBlock. Only trackers that are not in a block can
+/// be used as predecessors in \ref EventTracker::enterBlock.
 ///
 /// Allocation/storage/mapping of EventTrackers to MBBs is left to the user of
 /// the class.
@@ -266,6 +270,8 @@ class EventTrackerRebaser;
 /// expected to re-use the same EventTracker (which is required in case the MBB
 /// is its own predecessor) and call \ref EventTracker::enterBlock again, which
 /// clears the state and re-imports all incoming state.
+///
+/// Newly constructed trackers begin as "not in a block".
 class EventTracker {
   using RecordImpl = et_detail::RecordImpl;
   using CounterData = et_detail::CounterData;
@@ -298,21 +304,38 @@ public:
   ///
   /// \param Preds the EventTrackers of the predecessors of the MBB, in any
   /// order. May contain this EventTracker if the MBB is its own predecessor.
+  /// None of them may be in a block (asserted).
   /// \returns the rebaser that translates the checkpoints of \p Preds into
   /// this tracker (see \ref EventTrackerRebaser).
+  /// \pre This tracker is not in a block (asserted).
   EventTrackerRebaser enterBlock(ArrayRef<const EventTracker *> Preds);
 
-  /// FIXME: Rewrite docs
+  /// Ends the visit of the block, which may result in compressing the internal state of the tracker to a more efficient state.
+  /// Only the following records are guaranteed to be preserved after:
+  ///   - The most recent record of a given Kind or (RU, Kind) pair.
+  ///   - Persistent records
+  /// \pre This tracker is in a block (asserted).
+  void exitBlock();
+
+  /// \returns true if this tracker is between \ref enterBlock and
+  /// \ref exitBlock.
+  bool isInBlock() const { return InBlock; }
+
+  /// Appends a record of \p Kind for \p MI on \p T. Its wait value is 0.
   ///
+  /// \param IsPersistent If true, the record is kept by \ref exitBlock even
+  /// when younger records shadow it. Must be the same for all records of
+  /// \p MI on \p T.
+  /// \param RegUnits Sorted and unique. Not owned: must outlive the tracker.
   /// \param Increment How many times the event increments the counter (e.g.
   /// an instruction the hardware issues as several). Every pre-existing record
   /// of \p T ages by \p Increment, and \ref count of \p T grows by
-  /// \p Increment, capped at the limit of \p T. The new record's wait value is
-  /// 0.
+  /// \p Increment, capped at the limit of \p T.
   ///
   /// \returns the checkpoint of the new event.
+  /// \pre This tracker is in a block (asserted).
   EventTrackerCheckpoint record(InstCounterType T, MachineInstr &MI,
-                                bool IsUnique, SingleHWEvent Kind,
+                                bool IsPersistent, SingleHWEvent Kind,
                                 ArrayRef<MCRegUnit> RegUnits = {},
                                 unsigned Increment = 1);
 
@@ -327,6 +350,8 @@ public:
   /// Set the \ref count of \p T to its limit ( \ref isCapped returns true).
   /// The timeline is unaffected. If the counter isn't tracked or has no limit,
   /// does nothing.
+  /// This is the only mutation allowed outside of a block, e.g. to widen
+  /// once the out-state of a block can be compared to the previous one.
   /// \returns true if the count was widened, false otherwise.
   bool widenCount(InstCounterType T);
 
@@ -338,6 +363,7 @@ public:
   /// - The \ref count of \p T is no higher than \p N.
   /// - There are no records in the timeline with a wait value >= \p N.
   /// If \p N = 0, then \p T is no longer in the indeterminate state.
+  /// \pre This tracker is in a block (asserted).
   void drain(InstCounterType T, unsigned N = 0);
 
   /// Removes every record of \p T matching \p Pred, wherever it is in the
@@ -346,24 +372,19 @@ public:
   ///
   /// This is sound because wait values are derived from the clock (see the
   /// file header): removing a record never changes the wait values of the
-  /// others. \ref doCompaction relies on the same property.
+  /// others. \ref exitBlock relies on the same property.
   ///
   /// \pre Every removed record has completed on every path where it exists.
   /// The caller is responsible for this: the tracker cannot check it.
+  /// \pre This tracker is in a block (asserted).
   void drainIf(InstCounterType T,
                function_ref<bool(const EventTrackerRecord &)> Pred);
-
-  /// Performs compaction of the timeline.
-  /// Any record that is not marked as "unique", and is shadowed fully by newer
-  /// records is deleted. The remaining timeline will only contain unique
-  /// records, and records that are the only representative for one or more
-  /// (Kind, RU) combination.
-  void doCompaction();
 
   /// Mark \p T as being indeterminate, which means that we only track a subset
   /// of events.
   /// Implies \ref widenCount, only cleared by a \ref drain 0, and persists
   /// across joins.
+  /// \pre This tracker is in a block (asserted).
   /// FIXME: I feel like this is a bit of a breach of the separation of
   /// concerns. We don't store OoO bit here but we store indeterminate because
   /// it's arbitrary/easier. Reevaluate that split. Either trim this and
@@ -390,13 +411,14 @@ public:
   bool empty() const;
 
   /// Drain all records of \p T that have a wait value >= the cap of \p T.
+  /// \pre This tracker is in a block (asserted).
   void drainCappedRecords(InstCounterType T);
 
   /// \returns the current timeline for \p T, which contains all known in-flight
   /// (not drained) records. The timeline is always sorted by descending
   /// wait value (oldest first).
   /// The returned iterators are invalidated whenever the timeline changes (e.g.
-  /// \ref record, \ref drain, \ref enterBlock).
+  /// \ref record, \ref drain, \ref enterBlock, \ref exitBlock).
   ///
   /// If \p Hints is not empty, the returned range is narrowed down to a
   /// prefix of the timeline that contains all records which have one or more
@@ -421,8 +443,8 @@ public:
   /// \returns true if \p Other tracks the same state: for every counter, the
   /// same count and the same timeline (records compared by MI, kind and wait
   /// value).
-  /// The tracked MBB is not compared.
-  bool operator==(const EventTracker &Other) const;
+  /// The tracked MBB and whether the tracker is in a block are not compared.
+  bool isEquivalentTo(const EventTracker &Other) const;
 
   /// Prints a dump of all internal tracking state of this class to the stream
   /// \p OS. If \p IgnoreEmpty is true, do not print counters with a count of 0.
@@ -440,6 +462,10 @@ public:
 
 private:
   bool isCapped(const CounterData &CD) const;
+
+  /// Removes the records that are not persistent and fully shadowed by
+  /// younger records (see \ref exitBlock).
+  void compact();
 
   /// Import all records from the predecessor trackers in \p Preds and
   /// reconcile divergence at joins.
@@ -459,6 +485,9 @@ private:
   /// the counter is untracked. This wastes a bit of space but the added
   /// complexity of worrying about that space isn't worth it.
   SmallVector<CounterData, 0> Counters;
+
+  /// True between \ref enterBlock and \ref exitBlock.
+  bool InBlock = false;
 };
 
 /// An opaque point on the timeline of one counter: the instant at which an

@@ -198,18 +198,35 @@ EventTracker::enterBlock(ArrayRef<const EventTracker *> Preds) {
              MBB->printAsOperand(dbgs()); dbgs() << '\n');
   assert(Preds.size() == MBB->pred_size() &&
          "Expected one tracker per predecessor");
+  assert(!InBlock && "entering a block twice without exiting it");
+  // Predecessors must have exited their block, so their timelines are
+  // compacted. This is only to keep joins cheap: correctness and termination
+  // don't depend on it.
+  assert(none_of(Preds, [](const EventTracker *P) { return P->InBlock; }) &&
+         "joining from a tracker that is still in its block");
   // Capture the frames of the predecessors before the merge overwrites them:
   // this tracker may be one of them.
   EventTrackerRebaser RB(Preds);
   recordIncomings(Preds);
   RB.setNewClocks(*this);
+  InBlock = true;
   return RB;
 }
 
+void EventTracker::exitBlock() {
+  assert(InBlock && "exiting a block that was not entered");
+  LLVM_DEBUG(dbgs() << "[EventTracker] Exiting "; MBB->printAsOperand(dbgs());
+             dbgs() << '\n');
+  compact();
+  InBlock = false;
+}
+
 EventTrackerCheckpoint EventTracker::record(InstCounterType T, MachineInstr &MI,
-                                            bool IsUnique, SingleHWEvent Kind,
+                                            bool IsPersistent,
+                                            SingleHWEvent Kind,
                                             ArrayRef<MCRegUnit> RegUnits,
                                             unsigned Increment) {
+  assert(InBlock && "mutating a tracker outside of a block");
   CounterData &CD = Counters[T];
   assert(CD.isTracked() && "recording on an untracked counter");
   assert(CD.IC->getEvents().contains(Kind) && "event is not on this counter");
@@ -233,7 +250,7 @@ EventTrackerCheckpoint EventTracker::record(InstCounterType T, MachineInstr &MI,
   // NOTE: Unlike recordIncomings, we do not merge with a previous record of
   // the same MachineInstr. Having two such records is fine: one is carried
   // over from a backedge and the other is from a more recent iteration.
-  CD.Timeline.emplace_back(MI, IsUnique, Kind, CD.Clock, RegUnits);
+  CD.Timeline.emplace_back(MI, IsPersistent, Kind, CD.Clock, RegUnits);
 
   CD.PendingEventsCache |= Kind;
   for (MCRegUnit RU : RegUnits)
@@ -271,6 +288,7 @@ bool EventTracker::widenCount(InstCounterType T) {
 }
 
 void EventTracker::drain(InstCounterType T, unsigned N) {
+  assert(InBlock && "mutating a tracker outside of a block");
   CounterData &CD = Counters[T];
   assert(CD.isTracked());
   LLVM_DEBUG(dbgs() << "[EventTracker] Drain " << getInstCounterName(T)
@@ -324,6 +342,7 @@ void EventTracker::drain(InstCounterType T, unsigned N) {
 
 void EventTracker::drainIf(
     InstCounterType T, function_ref<bool(const EventTrackerRecord &)> Pred) {
+  assert(InBlock && "mutating a tracker outside of a block");
   CounterData &CD = Counters[T];
   assert(CD.isTracked());
 
@@ -355,7 +374,7 @@ void EventTracker::drainIf(
 #endif
 }
 
-void EventTracker::doCompaction() {
+void EventTracker::compact() {
   for (CounterData &CD : Counters) {
     if (!CD.isTracked())
       continue;
@@ -364,7 +383,7 @@ void EventTracker::doCompaction() {
     //  - Records that have at least one unique (RU, Kind) pair for the whole
     //   timeline. Records with no RUs are checked separately, we also keep
     //   the most recent one of each HWEvent.
-    //  - Unique records
+    //  - Persistent records
     //
     // The reason the stamp is also taken into account is simple: We want to
     // preserve divergent entries. We can have 2 entries at the same stamp, and
@@ -385,7 +404,7 @@ void EventTracker::doCompaction() {
             MayDelete = false;
         }
       }
-      return MayDelete && !R.IsUnique;
+      return MayDelete && !R.IsPersistent;
     };
     auto It = remove_if(reverse(CD.Timeline), RemovePred);
     LLVM_DEBUG({
@@ -403,6 +422,7 @@ void EventTracker::doCompaction() {
 }
 
 void EventTracker::markIndeterminate(InstCounterType T) {
+  assert(InBlock && "mutating a tracker outside of a block");
   CounterData &CD = Counters[T];
   assert(CD.isTracked());
 
@@ -424,7 +444,7 @@ bool EventTracker::isTimelineIdentical(InstCounterType T,
   return timelinesEqual(Counters[T], Other.Counters[T]);
 }
 
-bool EventTracker::operator==(const EventTracker &Other) const {
+bool EventTracker::isEquivalentTo(const EventTracker &Other) const {
   assert(Counters.size() == Other.Counters.size());
   // Timelines are kept sorted by compareRecords, which is a strict total order
   // on the records of a timeline (records with the same MachineInstr are merged
@@ -455,6 +475,7 @@ bool EventTracker::empty() const {
 }
 
 void EventTracker::drainCappedRecords(InstCounterType T) {
+  assert(InBlock && "mutating a tracker outside of a block");
   CounterData &CD = Counters[T];
   assert(CD.isTracked());
 
@@ -670,8 +691,9 @@ void EventTracker::mergeIncomings(CounterData &OldCData,
         // MachineInstr.
         assert(It->second.first.Kind == PredEntry.Kind &&
                "records of the same MachineInstr have different kinds");
-        assert(It->second.first.IsUnique == PredEntry.IsUnique &&
-               "records of the same MachineInstr have IsUnique values");
+        assert(It->second.first.IsPersistent == PredEntry.IsPersistent &&
+               "records of the same MachineInstr have different IsPersistent "
+               "values");
         assert(It->second.first.RegUnits == PredEntry.RegUnits &&
                "records of the same MachineInstr have different register "
                "units");

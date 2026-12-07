@@ -68,7 +68,8 @@ struct State {
   AsyncMarkState Async;
 
   bool operator==(const State &Other) const {
-    return ET == Other.ET && Async.equals(ET, Other.Async, Other.ET);
+    return ET.isEquivalentTo(Other.ET) &&
+           Async.equals(ET, Other.Async, Other.ET);
   }
 };
 
@@ -248,10 +249,9 @@ private:
   /// Records the events of \p MI into \p S.
   void recordEvents(State &S, MachineInstr &MI);
 
-  /// \returns true if the records of \p MI must be kept by
-  /// \ref EventTracker::doCompaction (the IsUnique flag of
-  /// \ref EventTracker::record), even when younger records with the same
-  /// register units and kind shadow them.
+  /// \returns true if the identity of \p MI matters and must be preserved, even
+  /// if another more recent instruction with the same observable properties
+  /// (HWEvent kind, RUs touched) exists.
   bool recordNeedsIdentity(const MachineInstr &MI) const;
 
   /// Models unknown stores left in flight by a caller or callee (T6).
@@ -1002,7 +1002,8 @@ Waitcnt AMDGPUNewInsertWaitcnts::removeNoOpWaits(const State &S,
     InstCounterType T = IC.getType();
     unsigned Val = W.get(T);
     // An indeterminate counter has events we don't track, so its count is
-    // not an upper bound (e.g. counters with an unknown limit can't be widened).
+    // not an upper bound (e.g. counters with an unknown limit can't be
+    // widened).
     if (Val != ~0u && Val >= S.ET.count(T) && !S.ET.isIndeterminate(T))
       W.set(T, ~0u);
   }
@@ -1137,14 +1138,14 @@ void AMDGPUNewInsertWaitcnts::recordEvents(State &S, MachineInstr &MI) {
     // V_WMMA_SCALE instructions use the VOP3PX2 encoding, which the hardware
     // treats as two VOP3P instructions: VA_VDST is incremented twice
     unsigned Increment = 1;
-    const bool IsUnique = recordNeedsIdentity(MI);
+    const bool IsPersistent = recordNeedsIdentity(MI);
 
     if ((T == VA_VDST_RD || T == VA_VDST_WR) &&
         AMDGPU::getHasMatrixScale(MI.getOpcode()) &&
         ST.hasVOP3PX2IncrementsVaVdstTwice())
       Increment = 2;
     const EventTrackerCheckpoint CP =
-        S.ET.record(T, MI, IsUnique, SingleHWEvent::encode(CounterEvents),
+        S.ET.record(T, MI, IsPersistent, SingleHWEvent::encode(CounterEvents),
                     TrackedRegUnits.getRegUnits(MI, T), Increment);
     if (shouldUpdateAsyncMark(TII, MI, T))
       S.Async.LastAsync[AsyncMarkState::getIndex(T)] = CP;
@@ -1543,9 +1544,7 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
   }
   assert(!NeedsEntryWait && "entry wait was never placed");
 
-  // Before leaving the block, perform compaction to reduce the amount of state
-  // we hold.
-  S.ET.doCompaction();
+  S.ET.exitBlock();
 }
 
 bool AMDGPUNewInsertWaitcnts::isSafeToDeallocVGPRs(
@@ -1600,8 +1599,7 @@ bool AMDGPUNewInsertWaitcnts::apply(const Solution &Sol) {
     const auto Rewrite = [&](MachineBasicBlock::instr_iterator It,
                              const Solution::WaitPoint &WP) {
       assert((WP.MI || !WP.RecomputeVCCZ) && "vccz recompute at block end");
-      assert((!WP.IsEntryWait ||
-              (MBB.isEntryBlock() && &WP == &BS->front())) &&
+      assert((!WP.IsEntryWait || (MBB.isEntryBlock() && &WP == &BS->front())) &&
              "entry wait not on the first point of the entry block");
       assert((!WP.SafeToDeallocVGPRs || (WP.MI && isEndPgm(*WP.MI))) &&
              "VGPR dealloc info on a non-S_ENDPGM point");
