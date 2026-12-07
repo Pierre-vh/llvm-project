@@ -298,10 +298,9 @@ public:
   ///
   /// \param Preds the EventTrackers of the predecessors of the MBB, in any
   /// order. May contain this EventTracker if the MBB is its own predecessor.
-  /// \param RB if not null, cleared and filled to translate the checkpoints of
-  /// \p Preds into this tracker (see \ref EventTrackerRebaser).
-  void enterBlock(ArrayRef<const EventTracker *> Preds,
-                  EventTrackerRebaser *RB = nullptr);
+  /// \returns the rebaser that translates the checkpoints of \p Preds into
+  /// this tracker (see \ref EventTrackerRebaser).
+  EventTrackerRebaser enterBlock(ArrayRef<const EventTracker *> Preds);
 
   /// FIXME: Rewrite docs
   ///
@@ -443,14 +442,16 @@ private:
   bool isCapped(const CounterData &CD) const;
 
   /// Import all records from the predecessor trackers in \p Preds and
-  /// reconcile divergence at joins. Fills \p RB if not null.
-  void recordIncomings(ArrayRef<const EventTracker *> Preds,
-                       EventTrackerRebaser *RB);
+  /// reconcile divergence at joins.
+  void recordIncomings(ArrayRef<const EventTracker *> Preds);
 
   /// Sets \p CD to the merge of the same counter in all of \p Preds: records
   /// of the same MachineInstr are collapsed (see \ref enterBlock). \p CD may
   /// belong to one of \p Preds.
   void mergeIncomings(CounterData &CD, ArrayRef<const EventTracker *> Preds);
+
+  /// Reads the frames of the trackers it translates between.
+  friend class EventTrackerRebaser;
 
   const MachineBasicBlock *MBB;
 
@@ -503,7 +504,7 @@ private:
 };
 
 /// Translates \ref EventTrackerCheckpoint "checkpoints" of predecessor trackers
-/// into checkpoints of the tracker that entered the block. Filled by
+/// into checkpoints of the tracker that entered the block. Returned by
 /// \ref EventTracker::enterBlock. Owns its data, so it stays valid after the
 /// predecessors change (including when the block is its own predecessor).
 class EventTrackerRebaser {
@@ -522,16 +523,32 @@ public:
 private:
   friend class EventTracker;
 
-  /// How to translate stamps of one counter of one predecessor.
+  /// Captures the frames of \p Preds. Must be called before the join
+  /// overwrites them.
+  explicit EventTrackerRebaser(ArrayRef<const EventTracker *> Preds);
+
+  /// Captures the clocks of \p ET, the tracker that entered the block, after
+  /// the join. Stamps keep their wait value across the join, whether a counter
+  /// was copied (same clock) or merged (rebased on a new clock).
+  void setNewClocks(const EventTracker &ET);
+
+  /// The frame of one counter of one predecessor, before the join.
   struct CounterEntry {
     uint32_t PredClock = 0;
     uint32_t PredWatermark = 0;
-    uint32_t NewClock = 0;
   };
-  using PredEntry = std::array<CounterEntry, NUM_INST_CNTS>;
 
-  /// 4 inline buckets hold up to 2 predecessors without allocating.
-  SmallDenseMap<const MachineBasicBlock *, PredEntry, 4> Preds;
+  /// The frame of every counter of one predecessor.
+  struct PredFrame {
+    int MBBNumber = -1;
+    std::array<CounterEntry, NUM_INST_CNTS> Counters;
+  };
+
+  /// Sorted by \ref PredFrame::MBBNumber, one per predecessor.
+  SmallVector<PredFrame, 2> PredFrames;
+
+  /// Clock of each counter of the entered block's tracker, after the join.
+  std::array<uint32_t, NUM_INST_CNTS> NewClocks = {};
 };
 
 } // namespace AMDGPU

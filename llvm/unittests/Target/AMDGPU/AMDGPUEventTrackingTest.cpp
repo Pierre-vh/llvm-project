@@ -49,15 +49,17 @@ public:
     return *Entry;
   }
 
-  /// \returns the tracker of \p MBB after entering it. Fills \p RB if not
-  /// null.
+  /// \returns the tracker of \p MBB after entering it. Sets \p RB to the
+  /// returned rebaser if not null.
   EventTracker &enterBlock(const MachineBasicBlock &MBB,
-                           EventTrackerRebaser *RB = nullptr) {
+                           std::optional<EventTrackerRebaser> *RB = nullptr) {
     EventTracker &ET = getTracker(MBB);
     SmallVector<const EventTracker *, 4> Preds;
     for (const MachineBasicBlock *P : MBB.predecessors())
       Preds.push_back(&getTracker(*P));
-    ET.enterBlock(Preds, RB);
+    EventTrackerRebaser Rebaser = ET.enterBlock(Preds);
+    if (RB)
+      *RB = std::move(Rebaser);
     return ET;
   }
 
@@ -1878,29 +1880,29 @@ body:             |
 
   Checkpoint PA0 = enterBlock(BB0).record(T, A, /*IsUnique=*/false, Read);
 
-  EventTrackerRebaser RB1;
+  std::optional<EventTrackerRebaser> RB1;
   EventTracker &ET1 = enterBlock(BB1, &RB1);
-  std::optional<Checkpoint> PA1 = RB1.translate(BB0, PA0);
+  std::optional<Checkpoint> PA1 = RB1->translate(BB0, PA0);
   ASSERT_TRUE(PA1);
   EXPECT_EQ(ET1.getWaitValue(*PA1), 0u);
   Checkpoint PB1 = ET1.record(T, B, /*IsUnique=*/false, Read);
   EXPECT_EQ(ET1.getWaitValue(*PA1), 1u);
 
-  EventTrackerRebaser RB2;
+  std::optional<EventTrackerRebaser> RB2;
   EventTracker &ET2 = enterBlock(BB2, &RB2);
-  std::optional<Checkpoint> PA2 = RB2.translate(BB0, PA0);
+  std::optional<Checkpoint> PA2 = RB2->translate(BB0, PA0);
   ASSERT_TRUE(PA2);
   ET2.record(T, C, /*IsUnique=*/false, Read);
   Checkpoint PD2 = ET2.record(T, D, /*IsUnique=*/false, Read);
   EXPECT_EQ(ET2.getWaitValue(*PA2), 2u);
 
   // bb.1: A = 1, B = 0. bb.2: A = 2, C = 1, D = 0.
-  EventTrackerRebaser RB3;
+  std::optional<EventTrackerRebaser> RB3;
   EventTracker &ET3 = enterBlock(BB3, &RB3);
-  std::optional<Checkpoint> PA31 = RB3.translate(BB1, *PA1);
-  std::optional<Checkpoint> PA32 = RB3.translate(BB2, *PA2);
-  std::optional<Checkpoint> PB3 = RB3.translate(BB1, PB1);
-  std::optional<Checkpoint> PD3 = RB3.translate(BB2, PD2);
+  std::optional<Checkpoint> PA31 = RB3->translate(BB1, *PA1);
+  std::optional<Checkpoint> PA32 = RB3->translate(BB2, *PA2);
+  std::optional<Checkpoint> PB3 = RB3->translate(BB1, PB1);
+  std::optional<Checkpoint> PD3 = RB3->translate(BB2, PD2);
   ASSERT_TRUE(PA31 && PA32 && PB3 && PD3);
   EXPECT_EQ(ET3.getWaitValue(*PA31), 1u);
   EXPECT_EQ(ET3.getWaitValue(*PA32), 2u);
@@ -1921,9 +1923,9 @@ body:             |
   // checkpoints of that predecessor only.
   ET2.drain(T, 1);
   enterBlock(BB3, &RB3);
-  EXPECT_TRUE(RB3.translate(BB1, *PA1));
-  EXPECT_FALSE(RB3.translate(BB2, *PA2));
-  EXPECT_TRUE(RB3.translate(BB2, PD2));
+  EXPECT_TRUE(RB3->translate(BB1, *PA1));
+  EXPECT_FALSE(RB3->translate(BB2, *PA2));
+  EXPECT_TRUE(RB3->translate(BB2, PD2));
 }
 
 /// A block that is its own predecessor: the rebaser captures the frame of the
@@ -1959,7 +1961,7 @@ body:             |
   const SingleHWEvent Read = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
 
   enterBlock(BB0);
-  EventTrackerRebaser RB;
+  std::optional<EventTrackerRebaser> RB;
   EventTracker &ET = enterBlock(BB1, &RB);
   Checkpoint PA = ET.record(T, A, /*IsUnique=*/false, Read);
   Checkpoint PB = ET.record(T, B, /*IsUnique=*/false, Read);
@@ -1968,9 +1970,9 @@ body:             |
   ET.drain(T, 2);
 
   enterBlock(BB1, &RB);
-  EXPECT_FALSE(RB.translate(BB1, PA));
-  std::optional<Checkpoint> NewPB = RB.translate(BB1, PB);
-  std::optional<Checkpoint> NewPB2 = RB.translate(BB1, PB2);
+  EXPECT_FALSE(RB->translate(BB1, PA));
+  std::optional<Checkpoint> NewPB = RB->translate(BB1, PB);
+  std::optional<Checkpoint> NewPB2 = RB->translate(BB1, PB2);
   ASSERT_TRUE(NewPB && NewPB2);
   EXPECT_EQ(ET.getWaitValue(*NewPB), 1u);
   EXPECT_EQ(ET.getWaitValue(*NewPB2), 0u);

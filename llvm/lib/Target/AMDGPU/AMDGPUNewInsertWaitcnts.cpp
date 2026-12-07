@@ -62,17 +62,14 @@ struct PassOptions {
 
 struct State {
   State(const MachineBasicBlock &MBB, ArrayRef<AMDGPUInstCounter> Counters)
-      : ET(MBB, Counters) {}
+      : ET(MBB, Counters), Async(MBB) {}
 
   EventTracker ET;
+  AsyncMarkState Async;
 
-  // TODO: ASYNCMARK state goes here. It must take part in operator==
-  // and the join.
-  //  - Join is currently handled by the EventTracker. Does it mean this State
-  //    will need to handle join in the future ? Can we find another way?
-  //    Can EventTracker do it?
-
-  bool operator==(const State &Other) const { return ET == Other.ET; }
+  bool operator==(const State &Other) const {
+    return ET == Other.ET && Async.equals(ET, Other.Async, Other.ET);
+  }
 };
 
 /// Per-instruction cache of information to avoid expensive recomputations
@@ -128,7 +125,7 @@ private:
   /// \p ForceDrain are fully drained before their terminator. The wait points
   /// of \p MBB are appended to \p BS.
   void walkBlock(MachineBasicBlock &MBB, State &S,
-                 ArrayRef<const EventTracker *> Preds,
+                 ArrayRef<const State *> Preds,
                  const DenseSet<const MachineBasicBlock *> &ForceDrain,
                  Solution::BasicBlockSolution &BS);
 
@@ -168,13 +165,24 @@ private:
   /// \param MI a MachineInstr, or nullptr to indicate the end of the MBB.
   /// \param Preceding Waits that precede \p MI
   /// \param ExtraWait Extra wait to take into account.
+  /// \param[out] NumAsyncMarksToErase set to the number of oldest async marks
+  /// that the WAIT_ASYNCMARKs of \p Preceding consume (see
+  /// \ref getAsyncMarkWaits).
   /// \param[out] ApplyOnly If not null, set to the waits that must be applied
   /// to \p S but not emitted (see the X_CNT handling of VMEM accesses).
   /// \returns everything to wait for before \p MI; this also includes
   /// \ref getWaitsRequiredBy
   Waitcnt getWaitsBefore(const State &S, const MachineInstr *MI,
                          const PrecedingWaits &Preceding, Waitcnt ExtraWait,
+                         unsigned &NumAsyncMarksToErase,
                          Waitcnt *ApplyOnly = nullptr);
+
+  /// Port of determineAsyncWait. \returns the wait of the WAIT_ASYNCMARK
+  /// operands \p Ns, in program order, given \p S. Each operand N waits for
+  /// all but the N youngest remaining marks and consumes the waited ones.
+  /// \param[out] NumToErase set to the number of oldest marks consumed.
+  Waitcnt getAsyncMarkWaits(const State &S, ArrayRef<unsigned> Ns,
+                            unsigned &NumToErase) const;
 
   /// Removes from \p Update the X_CNT and VM_VSRC waits implied by other waits
   /// of \p Check (which includes \p Update). All waits of \p Check are
@@ -347,10 +355,17 @@ void AMDGPUNewInsertWaitcnts::solve(Solution &Sol) {
   // MBBs marked for force draining. This means we'll ensure the output state of
   // the block is empty before moving on. This should ideally not be invoked
   // often, and provides an escape hatch to generate correct code no matter
-  // what.
+  // what. The async marks are emptied too: once every async operation has
+  // completed, no WAIT_ASYNCMARK needs a wait, whatever its operand.
   //
-  // TODO: Unsure of how this works with AsyncMarks? Is it valid to just empty
-  // the asyncmarks?
+  // FIXME: The async marks can make the iteration budget run out:
+  //  - A loop that pushes a mark per iteration without waiting on it grows the
+  //    marks by one per visit until MaxMarks (16). Reaching the fixpoint takes
+  //    up to 17 visits, above IterationLimitForRetreatingBlocks.
+  //  - Likewise for a loop doing WAIT_ASYNCMARK(N), with N >= 15, before
+  //    pushing its mark.
+  // Such loops are force-drained at their latch (see
+  // asyncmark-loop-budget.mir).
   //
   // TODO: Add a diagnostic when hitting a force drain?
   DenseSet<const MachineBasicBlock *> ForceDrain;
@@ -379,9 +394,9 @@ void AMDGPUNewInsertWaitcnts::solve(Solution &Sol) {
     // Old.
     State &New = OutStates.at(MBB);
     State Old = std::exchange(New, State(*MBB, InstCounters));
-    SmallVector<const EventTracker *, 4> Preds;
+    SmallVector<const State *, 4> Preds;
     for (const MachineBasicBlock *P : MBB->predecessors())
-      Preds.push_back(P == MBB ? &Old.ET : &OutStates.at(P).ET);
+      Preds.push_back(P == MBB ? &Old : &OutStates.at(P));
 
     // The last visit always wins, so preemptively clear the solution.
     Solution::BasicBlockSolution &BS = Sol[*MBB];
@@ -518,11 +533,9 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsAtEnd(
   return W;
 }
 
-Waitcnt AMDGPUNewInsertWaitcnts::getWaitsBefore(const State &S,
-                                                const MachineInstr *MI,
-                                                const PrecedingWaits &Preceding,
-                                                Waitcnt ExtraWait,
-                                                Waitcnt *ApplyOnly) {
+Waitcnt AMDGPUNewInsertWaitcnts::getWaitsBefore(
+    const State &S, const MachineInstr *MI, const PrecedingWaits &Preceding,
+    Waitcnt ExtraWait, unsigned &NumAsyncMarksToErase, Waitcnt *ApplyOnly) {
   // The waits are kept in two parts until the end:
   //  - Kept: hard waits already in the code, and soft ones at -O0 (SIW:1677).
   //    Never simplified.
@@ -564,7 +577,8 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsBefore(const State &S,
     });
   }
 
-  // TODO: WAIT_ASYNCMARK in the preceding waits (App. B).
+  Rest = Rest.combined(
+      getAsyncMarkWaits(S, Preceding.AsyncMarkWaits, NumAsyncMarksToErase));
 
   // A partial wait on a counter that needs a wait for 0 would be skipped by
   // applyWait, leaving the dependency in flight. Waits already in the code
@@ -575,6 +589,37 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsBefore(const State &S,
   Rest = Rest.combined(Dep);
   removeImpliedWaits(S, Kept.combined(Rest), Rest);
   return Kept.combined(Rest);
+}
+
+Waitcnt AMDGPUNewInsertWaitcnts::getAsyncMarkWaits(const State &S,
+                                                   ArrayRef<unsigned> Ns,
+                                                   unsigned &NumToErase) const {
+  const ArrayRef<AsyncMarkState::Snapshot> Marks = S.Async.Marks;
+  // The marks left after the operands visited so far.
+  size_t Size = Marks.size();
+  Waitcnt W;
+  for (unsigned N : Ns) {
+    // Older marks may have been dropped at a join: make sure that a wait is
+    // still generated (SIW:1382-1389).
+    if (Size == AsyncMarkState::MaxMarks)
+      N = std::min(N, AsyncMarkState::MaxMarks - 1);
+    if (Size <= N)
+      continue;
+
+    // Marks are erased from the front, so the remaining ones are the last
+    // Size marks.
+    const AsyncMarkState::Snapshot &Mark = Marks[Marks.size() - N - 1];
+    for (auto [T, CP] : zip_equal(AsyncMarkState::Counters, Mark)) {
+      if (!CP)
+        continue;
+      if (std::optional<unsigned> WaitValue = S.ET.getWaitValue(*CP))
+        W.add(T, waitFor(S, T, *WaitValue));
+    }
+    Size = N;
+  }
+
+  NumToErase = Marks.size() - Size;
+  return W;
 }
 
 void AMDGPUNewInsertWaitcnts::removeWaitsResolvedByHardware(
@@ -1028,7 +1073,6 @@ void AMDGPUNewInsertWaitcnts::applyWait(State &S, const Waitcnt &WaitIn) {
   // after the drains: completed stores have completed their translations too.
   if (unsigned Xcnt = getImpliedXcnt(S, Applied); Xcnt != ~0u)
     S.ET.drain(X_CNT, Xcnt);
-  // TODO: ASYNCMARK state update (App. B).
 }
 
 void AMDGPUNewInsertWaitcnts::clearBarrierSCCWrites(State &S,
@@ -1103,8 +1147,11 @@ void AMDGPUNewInsertWaitcnts::recordEvents(State &S, MachineInstr &MI) {
         AMDGPU::getHasMatrixScale(MI.getOpcode()) &&
         ST.hasVOP3PX2IncrementsVaVdstTwice())
       Increment = 2;
-    S.ET.record(T, MI, IsUnique, SingleHWEvent::encode(CounterEvents),
-                TrackedRegUnits.getRegUnits(MI, T), Increment);
+    const EventTrackerCheckpoint CP =
+        S.ET.record(T, MI, IsUnique, SingleHWEvent::encode(CounterEvents),
+                    TrackedRegUnits.getRegUnits(MI, T), Increment);
+    if (shouldUpdateAsyncMark(TII, MI, T))
+      S.Async.LastAsync[AsyncMarkState::getIndex(T)] = CP;
   }
   assert(RecordedEvents == Events && "event has no counter");
 
@@ -1137,7 +1184,8 @@ void AMDGPUNewInsertWaitcnts::recordEvents(State &S, MachineInstr &MI) {
   if (DrainsXcnt)
     S.ET.drain(X_CNT, 0);
 
-  // TODO: ASYNCMARK push (App. B).
+  if (MI.getOpcode() == AMDGPU::ASYNCMARK)
+    S.Async.Marks.push_back(S.Async.LastAsync);
 }
 
 void AMDGPUNewInsertWaitcnts::setStateOnFunctionEntryOrReturn(State &S) {
@@ -1308,10 +1356,18 @@ unsigned AMDGPUNewInsertWaitcnts::waitFor(const State &S, InstCounterType T,
 }
 
 void AMDGPUNewInsertWaitcnts::walkBlock(
-    MachineBasicBlock &MBB, State &S, ArrayRef<const EventTracker *> Preds,
+    MachineBasicBlock &MBB, State &S, ArrayRef<const State *> Preds,
     const DenseSet<const MachineBasicBlock *> &ForceDrain,
     Solution::BasicBlockSolution &BS) {
-  S.ET.enterBlock(Preds);
+  SmallVector<const EventTracker *, 4> PredTrackers;
+  SmallVector<const AsyncMarkState *, 4> PredAsyncMarks;
+  for (const State *P : Preds) {
+    PredTrackers.push_back(&P->ET);
+    PredAsyncMarks.push_back(&P->Async);
+  }
+
+  const EventTrackerRebaser RB = S.ET.enterBlock(PredTrackers);
+  S.Async.join(RB, PredAsyncMarks);
 
   // X_CNT never has both SMEM and VMEM translations pending:
   //  - On a single path, the hardware waits for the translations of one group
@@ -1324,7 +1380,6 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
           !(S.ET.getPendingEvents(X_CNT).contains(HWEvents::SMEM_GROUP) &&
             S.ET.getPendingEvents(X_CNT).contains(HWEvents::VMEM_GROUP))) &&
          "X_CNT has both SMEM and VMEM translations pending at a join");
-  // TODO: AsyncMark state join too
 
   bool IsEntryWithWaits = MBB.isEntryBlock() && EntryBlocksNeedWaits;
   if (IsEntryWithWaits)
@@ -1385,13 +1440,16 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
     // Check the instruction dependencies and add necessary waitcnts
     // before it.
     Waitcnt ApplyOnly;
-    Waitcnt W = getWaitsBefore(S, &MI, Preceding, Extra, &ApplyOnly);
+    unsigned NumAsyncMarksToErase = 0;
+    Waitcnt W = getWaitsBefore(S, &MI, Preceding, Extra, NumAsyncMarksToErase,
+                               &ApplyOnly);
 
     // From here on now, we'll change the TL by applying waits and adding new
     // events. Disable the PerInstCache so it cannot go stale.
     PerInstCache.reset();
 
     applyWait(S, W.combined(ApplyOnly));
+    S.Async.eraseOldestMarks(NumAsyncMarksToErase);
     WP.W = W;
 
 #ifdef EXPENSIVE_CHECKS
@@ -1400,9 +1458,12 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
 
     // A forced drain must leave nothing in flight, e.g. if getAllZeroWaitcnt
     // misses a counter. Checked before the terminator records its own events.
-    assert((MI.getIterator() != MBB.getFirstTerminator() ||
-            !ForceDrain.contains(&MBB) || S.ET.empty()) &&
-           "forced drain left events in flight");
+    if (MI.getIterator() == MBB.getFirstTerminator() &&
+        ForceDrain.contains(&MBB)) {
+      assert(S.ET.empty() && S.Async.isDead(S.ET) &&
+             "forced drain left events in flight");
+      S.Async.clear();
+    }
 
     // Need S_NOP between the forced wait after an always-GDS instruction and
     // S_ENDPGM.
@@ -1430,10 +1491,16 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
     if (NeedsEntryWait) // entry block with only waits and meta instructions
       Extra = Extra.combined(getEntryWait());
 
-    Waitcnt W = getWaitsBefore(S, /*MI=*/nullptr, Preceding, Extra);
+    unsigned NumAsyncMarksToErase = 0;
+    Waitcnt W = getWaitsBefore(S, /*MI=*/nullptr, Preceding, Extra,
+                               NumAsyncMarksToErase);
     applyWait(S, W);
-    assert((!ForceDrain.contains(&MBB) || S.ET.empty()) &&
-           "forced drain left events in flight");
+    S.Async.eraseOldestMarks(NumAsyncMarksToErase);
+    if (ForceDrain.contains(&MBB)) {
+      assert(S.ET.empty() && S.Async.isDead(S.ET) &&
+             "forced drain left events in flight");
+      S.Async.clear();
+    }
 
     Solution::WaitPoint &WP = BS.emplace_back();
     WP.W = W;

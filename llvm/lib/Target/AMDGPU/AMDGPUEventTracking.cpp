@@ -192,13 +192,18 @@ EventTracker::EventTracker(const MachineBasicBlock &MBB,
     Counters[IC.getType()].IC = &IC;
 }
 
-void EventTracker::enterBlock(ArrayRef<const EventTracker *> Preds,
-                              EventTrackerRebaser *RB) {
+EventTrackerRebaser
+EventTracker::enterBlock(ArrayRef<const EventTracker *> Preds) {
   LLVM_DEBUG(dbgs() << "\n[EventTracker] Entering ";
              MBB->printAsOperand(dbgs()); dbgs() << '\n');
   assert(Preds.size() == MBB->pred_size() &&
          "Expected one tracker per predecessor");
-  recordIncomings(Preds, RB);
+  // Capture the frames of the predecessors before the merge overwrites them:
+  // this tracker may be one of them.
+  EventTrackerRebaser RB(Preds);
+  recordIncomings(Preds);
+  RB.setNewClocks(*this);
+  return RB;
 }
 
 EventTrackerCheckpoint EventTracker::record(InstCounterType T, MachineInstr &MI,
@@ -697,11 +702,7 @@ void EventTracker::mergeIncomings(CounterData &OldCData,
   OldCData = std::move(CData);
 }
 
-void EventTracker::recordIncomings(ArrayRef<const EventTracker *> Preds,
-                                   EventTrackerRebaser *RB) {
-  if (RB)
-    RB->Preds.clear();
-
+void EventTracker::recordIncomings(ArrayRef<const EventTracker *> Preds) {
   LLVM_DEBUG(if (!Preds.empty()) {
     dbgs() << "[EventTracker] Recording incoming events (merge) from "
               "predecessors:\n";
@@ -719,17 +720,6 @@ void EventTracker::recordIncomings(ArrayRef<const EventTracker *> Preds,
 
     const InstCounterType T = OldCData.IC->getType();
 
-    // Capture the frames of the predecessors before the merge overwrites
-    // anything (this tracker may be one of the Preds).
-    if (RB) {
-      for (const EventTracker *Pred : Preds) {
-        const CounterData &PredCData = Pred->Counters[T];
-        EventTrackerRebaser::CounterEntry &E = RB->Preds[Pred->MBB][T];
-        E.PredClock = PredCData.Clock;
-        E.PredWatermark = PredCData.Watermark;
-      }
-    }
-
     // Fast path: with a single predecessor, the merged state is the state of
     // the predecessor, unless records of the same MachineInstr must be
     // collapsed (e.g. one carried over a backedge and a younger one).
@@ -744,13 +734,6 @@ void EventTracker::recordIncomings(ArrayRef<const EventTracker *> Preds,
     } else {
       mergeIncomings(OldCData, Preds);
     }
-
-    // Stamps keep their wait value across the join, whether the counter was
-    // copied (identity: same clock) or merged (rebased on the new clock).
-    if (RB) {
-      for (const EventTracker *Pred : Preds)
-        RB->Preds[Pred->MBB][T].NewClock = OldCData.Clock;
-    }
   }
 
 #ifdef EXPENSIVE_CHECKS
@@ -763,12 +746,42 @@ void EventTracker::recordIncomings(ArrayRef<const EventTracker *> Preds,
   });
 }
 
+EventTrackerRebaser::EventTrackerRebaser(ArrayRef<const EventTracker *> Preds) {
+  const auto ByNumber = [](const EventTracker *A, const EventTracker *B) {
+    return A->MBB->getNumber() < B->MBB->getNumber();
+  };
+  const auto SameMBB = [](const EventTracker *A, const EventTracker *B) {
+    return A->MBB == B->MBB;
+  };
+
+  // Sort by block number for translate. A predecessor may be listed twice.
+  SmallVector<const EventTracker *, 4> Sorted(Preds);
+  sort(Sorted, ByNumber);
+  Sorted.erase(unique(Sorted, SameMBB), Sorted.end());
+
+  for (const EventTracker *Pred : Sorted) {
+    PredFrame &Frame = PredFrames.emplace_back();
+    Frame.MBBNumber = Pred->MBB->getNumber();
+    for (auto [Entry, CD] : zip_equal(Frame.Counters, Pred->Counters))
+      Entry = {CD.Clock, CD.Watermark};
+  }
+}
+
+void EventTrackerRebaser::setNewClocks(const EventTracker &ET) {
+  for (auto [NewClock, CD] : zip_equal(NewClocks, ET.Counters))
+    NewClock = CD.Clock;
+}
+
 std::optional<EventTrackerCheckpoint>
 EventTrackerRebaser::translate(const MachineBasicBlock &Pred,
                                EventTrackerCheckpoint PredPoint) const {
-  auto It = Preds.find(&Pred);
-  assert(It != Preds.end() && "not a predecessor of the entered block");
-  const CounterEntry &E = It->second[PredPoint.T];
+  const int Number = Pred.getNumber();
+  const auto *It =
+      lower_bound(PredFrames, Number,
+                  [](const PredFrame &F, int N) { return F.MBBNumber < N; });
+  assert(It != PredFrames.end() && It->MBBNumber == Number &&
+         "not a predecessor of the entered block");
+  const CounterEntry &E = It->Counters[PredPoint.T];
 
   // Liveness is checked in the predecessor's frame.
   if (PredPoint.Stamp <= E.PredWatermark)
@@ -779,8 +792,9 @@ EventTrackerRebaser::translate(const MachineBasicBlock &Pred,
   // at most the new clock (see mergeIncomings).
   assert(PredPoint.Stamp <= E.PredClock && "checkpoint is ahead of the clock");
   uint32_t Wait = E.PredClock - PredPoint.Stamp;
-  assert(Wait < E.NewClock && "checkpoint does not fit in the new frame");
-  return EventTrackerCheckpoint(PredPoint.T, E.NewClock - Wait);
+  const uint32_t NewClock = NewClocks[PredPoint.T];
+  assert(Wait < NewClock && "checkpoint does not fit in the new frame");
+  return EventTrackerCheckpoint(PredPoint.T, NewClock - Wait);
 }
 
 } // namespace AMDGPU

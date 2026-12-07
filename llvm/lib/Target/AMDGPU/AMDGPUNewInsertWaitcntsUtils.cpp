@@ -87,10 +87,6 @@ Waitcnt decode(const MachineInstr &MI, const IsaVersion &IV) {
     return W;
   }
   case AMDGPU::WAIT_ASYNCMARK:
-    // FIXME: ASYNCMARKs are not implemented so this is a safe approximation.
-    W.set(LOAD_CNT, 0);
-    W.set(ASYNC_CNT, 0);
-    W.set(TENSOR_CNT, 0);
     return W;
   case AMDGPU::S_WAITCNT_lds_direct:
     llvm_unreachable("S_WAITCNT_lds_direct does not fit here");
@@ -134,6 +130,100 @@ Waitcnt mergeVaVdst(Waitcnt W) {
 bool isVmemAccess(const SIInstrInfo &TII, const MachineInstr &MI) {
   return (TII.isFLAT(MI) && TII.mayAccessVMEMThroughFlat(MI)) ||
          (TII.isVMEM(MI) && !getMUBUFIsBufferInv(MI.getOpcode()));
+}
+
+bool shouldUpdateAsyncMark(const SIInstrInfo &TII, const MachineInstr &MI,
+                           InstCounterType T) {
+  // Port of SIInsertWaitcnts::shouldUpdateAsyncMark.
+  if (SIInstrInfo::usesTENSOR_CNT(MI))
+    return T == TENSOR_CNT;
+  if (!TII.isAsyncLdsDmaWrite(MI))
+    return false;
+  if (SIInstrInfo::usesASYNC_CNT(MI))
+    return T == ASYNC_CNT;
+  return T == LOAD_CNT;
+}
+
+unsigned AsyncMarkState::getIndex(InstCounterType T) {
+  const auto *It = find(Counters, T);
+  assert(It != std::end(Counters) && "not an async counter");
+  return It - std::begin(Counters);
+}
+
+void AsyncMarkState::clear() {
+  LastAsync = {};
+  Marks.clear();
+}
+
+void AsyncMarkState::eraseOldestMarks(unsigned N) {
+  Marks.erase(Marks.begin(), Marks.begin() + N);
+}
+
+void AsyncMarkState::join(const EventTrackerRebaser &RB,
+                          ArrayRef<const AsyncMarkState *> Preds) {
+  assert(!is_contained(Preds, this) && "joining into a predecessor");
+  clear();
+
+  size_t Size = 0;
+  for (const AsyncMarkState *P : Preds)
+    Size = std::max(Size, P->Marks.size());
+  Size = std::min<size_t>(Size, MaxMarks);
+  Marks.resize(Size);
+
+  // Keeps the youngest checkpoint: max() of the old pass's scores, absent
+  // being the identity.
+  const auto MergeInto = [&](Snapshot &Dst, const MachineBasicBlock &Pred,
+                             const Snapshot &Src) {
+    for (auto [D, S] : zip_equal(Dst, Src)) {
+      if (!S)
+        continue;
+      std::optional<EventTrackerCheckpoint> CP = RB.translate(Pred, *S);
+      if (CP && (!D || *D < *CP))
+        D = CP;
+    }
+  };
+
+  for (const AsyncMarkState *P : Preds) {
+    const MachineBasicBlock &Pred = *P->MBB;
+    MergeInto(LastAsync, Pred, P->LastAsync);
+    // Align by recency, from the back. Marks older than the MaxMarks youngest
+    // are dropped.
+    ArrayRef<Snapshot> PredMarks = ArrayRef(P->Marks).take_back(Size);
+    for (auto [Dst, Src] : zip(reverse(Marks), reverse(PredMarks)))
+      MergeInto(Dst, Pred, Src);
+  }
+}
+
+bool AsyncMarkState::equals(const EventTracker &ET, const AsyncMarkState &Other,
+                            const EventTracker &OtherET) const {
+  using WaitValues = std::array<std::optional<unsigned>, NumCounters>;
+  const auto GetWaitValues = [](const EventTracker &ET, const Snapshot &Snap) {
+    WaitValues Values;
+    for (auto [V, CP] : zip_equal(Values, Snap)) {
+      if (CP)
+        V = ET.getWaitValue(*CP);
+    }
+    return Values;
+  };
+  const auto SameWaitValues = [&](const Snapshot &A, const Snapshot &B) {
+    return GetWaitValues(ET, A) == GetWaitValues(OtherET, B);
+  };
+
+  if (Marks.size() != Other.Marks.size() ||
+      !SameWaitValues(LastAsync, Other.LastAsync))
+    return false;
+  return all_of(zip_equal(Marks, Other.Marks), [&](const auto &Pair) {
+    return SameWaitValues(std::get<0>(Pair), std::get<1>(Pair));
+  });
+}
+
+bool AsyncMarkState::isDead(const EventTracker &ET) const {
+  const auto IsDead = [&](const Snapshot &Snap) {
+    return none_of(Snap, [&](const std::optional<EventTrackerCheckpoint> &CP) {
+      return CP && ET.getWaitValue(*CP);
+    });
+  };
+  return IsDead(LastAsync) && all_of(Marks, IsDead);
 }
 
 bool removeRedundantSoftXcnts(MachineBasicBlock &MBB, const SIInstrInfo &TII,
@@ -1149,6 +1239,11 @@ void PrecedingWaits::add(MachineInstr &MI, const IsaVersion &IV) {
 
   if (Opcode == AMDGPU::S_WAITCNT_lds_direct) {
     SeenLDSDirectWait = true;
+    return;
+  }
+
+  if (Opcode == AMDGPU::WAIT_ASYNCMARK) {
+    AsyncMarkWaits.push_back(static_cast<unsigned>(MI.getOperand(0).getImm()));
     return;
   }
 

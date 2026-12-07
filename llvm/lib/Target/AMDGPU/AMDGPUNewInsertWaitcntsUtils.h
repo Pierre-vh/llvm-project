@@ -13,6 +13,7 @@
 #ifndef LLVM_LIB_TARGET_AMDGPU_AMDGPUNEWINSERTWAITCNTSUTILS_H
 #define LLVM_LIB_TARGET_AMDGPU_AMDGPUNEWINSERTWAITCNTSUTILS_H
 
+#include "AMDGPUEventTracking.h"
 #include "AMDGPUWaitcntUtils.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
@@ -54,11 +55,11 @@ bool isNonWaitcntMetaInst(const MachineInstr &MI);
 /// on a target with ISA version \p IV.
 /// \pre isWaitInstr(MI) and \p MI is not S_WAITCNT_lds_direct, whose wait
 /// depends on the pending LDS DMAs.
-/// WAIT_ASYNCMARK is decoded conservatively as a full drain of the counters
-/// that track asynchronous operations. Legacy S_WAITCNT on gfx12+ decodes to
-/// no wait. S_WAITCNT_DEPCTR decodes its VA_VDST field into both VA_VDST_RD and
-/// VA_VDST_WR, and its VM_VSRC field into VM_VSRC. Its other fields are
-/// ignored.
+/// WAIT_ASYNCMARK decodes to no wait: its wait depends on the async marks
+/// pending before it (see \ref PrecedingWaits). Legacy S_WAITCNT on gfx12+
+/// decodes to no wait. S_WAITCNT_DEPCTR decodes its VA_VDST field into both
+/// VA_VDST_RD and VA_VDST_WR, and its VM_VSRC field into VM_VSRC. Its other
+/// fields are ignored.
 Waitcnt decode(const MachineInstr &MI, const IsaVersion &IV);
 
 /// \returns the start of the preceding waits of \p It: the maximal sequence of
@@ -78,6 +79,72 @@ Waitcnt mergeVaVdst(Waitcnt W);
 
 /// \returns true if \p MI accesses VMEM
 bool isVmemAccess(const SIInstrInfo &TII, const MachineInstr &MI);
+
+/// \returns true if the event of \p MI on \p T is an asynchronous operation
+/// that the next ASYNCMARK covers: tensor operations on TENSOR_CNT, and async
+/// LDS DMA writes on ASYNC_CNT if they use it, else on LOAD_CNT.
+bool shouldUpdateAsyncMark(const SIInstrInfo &TII, const MachineInstr &MI,
+                           InstCounterType T);
+
+/// State of the async marks (ASYNCMARK / WAIT_ASYNCMARK). Port of the
+/// AsyncMarks and AsyncScore of the old pass, on top of the checkpoints of an
+/// EventTracker: every checkpoint belongs to the tracker of the same block.
+///
+/// A mark is a snapshot, taken at an ASYNCMARK, of the youngest async
+/// operation (see \ref shouldUpdateAsyncMark) of each counter.
+/// WAIT_ASYNCMARK(N) waits until at most N marks are pending.
+struct AsyncMarkState {
+  /// The counters async operations are recorded on.
+  static constexpr InstCounterType Counters[] = {LOAD_CNT, ASYNC_CNT,
+                                                 TENSOR_CNT};
+  static constexpr unsigned NumCounters = std::size(Counters);
+
+  /// Maximum number of marks kept at a join (see the old pass's
+  /// MaxAsyncMarks). Straight-line code can push more.
+  static constexpr unsigned MaxMarks = 16;
+
+  /// Checkpoints indexed like \ref Counters. std::nullopt: nothing to wait for.
+  using Snapshot =
+      std::array<std::optional<EventTrackerCheckpoint>, NumCounters>;
+
+  explicit AsyncMarkState(const MachineBasicBlock &MBB) : MBB(&MBB) {}
+
+  /// The block of the EventTracker that the checkpoints belong to.
+  const MachineBasicBlock *MBB;
+
+  /// The youngest async operation of each counter (the old pass's AsyncScore).
+  Snapshot LastAsync;
+
+  /// Oldest first. Marks whose operations all completed are kept: only their
+  /// number matters.
+  SmallVector<Snapshot, 4> Marks;
+
+  /// \returns the index of \p T in \ref Counters.
+  static unsigned getIndex(InstCounterType T);
+
+  /// Resets to the state of a block with no async operation.
+  void clear();
+
+  /// Removes the \p N oldest marks.
+  void eraseOldestMarks(unsigned N);
+
+  /// Sets this to the join of \p Preds, the states of the predecessors of the
+  /// block, whose checkpoints are translated by \p RB. Port of
+  /// mergeAsyncMarks: keeps at most \ref MaxMarks marks, aligned by recency,
+  /// and the youngest checkpoint of each slot.
+  void join(const EventTrackerRebaser &RB,
+            ArrayRef<const AsyncMarkState *> Preds);
+
+  /// \returns true if this, with \p ET, and \p Other, with \p OtherET, have
+  /// the same number of marks and the same wait values. A dead checkpoint is
+  /// equal to an absent one.
+  bool equals(const EventTracker &ET, const AsyncMarkState &Other,
+              const EventTracker &OtherET) const;
+
+  /// \returns true if every operation of every checkpoint has completed in
+  /// \p ET.
+  bool isDead(const EventTracker &ET) const;
+};
 
 /// Erases the soft S_WAIT_XCNT right before an atomic RMW in \p MBB if an
 /// earlier atomic RMW of the same sequence already has one.
@@ -260,6 +327,14 @@ bool mayAccessLDSWrittenByDMA(AAResults *AA, const MachineInstr &MI,
 /// without an IR value are considered the same.
 bool mayStoreToLoadedAddress(const MachineInstr &MI, const MachineInstr &Load);
 
+//===----------------------------------------------------------------------===//
+// AsyncMarks State and Helpers
+//===----------------------------------------------------------------------===//
+
+//===----------------------------------------------------------------------===//
+// Misc. Transforms and Utils
+//===----------------------------------------------------------------------===//
+
 /// Decides where the "vccz recompute" workaround is needed.
 ///
 /// There are two reasons why vccz (the hardware "vcc == 0" bit read by
@@ -344,6 +419,10 @@ bool emitVGPRDealloc(MachineInstr &EndPgm, VGPRDeallocMode Mode,
                      bool SafeToMessage, const GCNSubtarget &ST,
                      const SIInstrInfo &TII);
 
+//===----------------------------------------------------------------------===//
+// Solver Utils
+//===----------------------------------------------------------------------===//
+
 /// The result of the solver: the wait points of every block it visited. The
 /// solver does not modify the code, it fills this object, which is then
 /// applied.
@@ -413,6 +492,12 @@ bool isFunctionReturn(const MachineInstr &MI);
 /// \returns true if the MIR was modified.
 bool insertEntryFunctionPrologue(MachineFunction &MF, const GCNSubtarget &ST,
                                  const SIInstrInfo &TII);
+
+//===----------------------------------------------------------------------===//
+// Reverse Post-Order Utilities
+//
+// FIXME: Could this go into its own separate file ? e.g. AMDGPURPOUtils.h
+//===----------------------------------------------------------------------===//
 
 /// Utility to visit a MachineFunction in reverse post order, with some extras.
 class WaitcntRPOInfo {
@@ -518,6 +603,8 @@ private:
 struct PrecedingWaits {
   Waitcnt CombinedWaits;
   SmallVector<Waitcnt> SoftWaits;
+  /// Operands of the WAIT_ASYNCMARK instructions, in program order.
+  SmallVector<unsigned, 1> AsyncMarkWaits;
   bool SeenLDSDirectWait = false;
 
   /// Add a wait instr \p MI, decoded for ISA version \p IV.
