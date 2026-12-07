@@ -192,17 +192,19 @@ EventTracker::EventTracker(const MachineBasicBlock &MBB,
     Counters[IC.getType()].IC = &IC;
 }
 
-void EventTracker::enterBlock(ArrayRef<const EventTracker *> Preds) {
+void EventTracker::enterBlock(ArrayRef<const EventTracker *> Preds,
+                              EventTrackerRebaser *RB) {
   LLVM_DEBUG(dbgs() << "\n[EventTracker] Entering ";
              MBB->printAsOperand(dbgs()); dbgs() << '\n');
   assert(Preds.size() == MBB->pred_size() &&
          "Expected one tracker per predecessor");
-  recordIncomings(Preds);
+  recordIncomings(Preds, RB);
 }
 
-void EventTracker::record(InstCounterType T, MachineInstr &MI, bool IsUnique,
-                          SingleHWEvent Kind, ArrayRef<MCRegUnit> RegUnits,
-                          unsigned Increment) {
+EventTrackerCheckpoint EventTracker::record(InstCounterType T, MachineInstr &MI,
+                                            bool IsUnique, SingleHWEvent Kind,
+                                            ArrayRef<MCRegUnit> RegUnits,
+                                            unsigned Increment) {
   CounterData &CD = Counters[T];
   assert(CD.isTracked() && "recording on an untracked counter");
   assert(CD.IC->getEvents().contains(Kind) && "event is not on this counter");
@@ -240,6 +242,17 @@ void EventTracker::record(InstCounterType T, MachineInstr &MI, bool IsUnique,
 #ifdef EXPENSIVE_CHECKS
   verify();
 #endif
+
+  return EventTrackerCheckpoint(T, CD.Clock);
+}
+
+std::optional<unsigned>
+EventTracker::getWaitValue(EventTrackerCheckpoint CP) const {
+  const CounterData &CD = Counters[CP.T];
+  assert(CD.isTracked());
+  if (!CD.isLive(CP.Stamp))
+    return std::nullopt;
+  return CD.waitOf(CP.Stamp);
 }
 
 bool EventTracker::widenCount(InstCounterType T) {
@@ -639,8 +652,7 @@ void EventTracker::mergeIncomings(CounterData &OldCData,
     CData.IsIndeterminate |= PredCData.IsIndeterminate;
 
     assert(PredCData.Watermark <= PredCData.Clock);
-    LargestSpan =
-        std::max(LargestSpan, PredCData.Clock - PredCData.Watermark);
+    LargestSpan = std::max(LargestSpan, PredCData.Clock - PredCData.Watermark);
 
     for (const RecordImpl &PredEntry : PredCData.Timeline) {
       // At a join, collapse records from all predecessors with the same
@@ -685,7 +697,11 @@ void EventTracker::mergeIncomings(CounterData &OldCData,
   OldCData = std::move(CData);
 }
 
-void EventTracker::recordIncomings(ArrayRef<const EventTracker *> Preds) {
+void EventTracker::recordIncomings(ArrayRef<const EventTracker *> Preds,
+                                   EventTrackerRebaser *RB) {
+  if (RB)
+    RB->Preds.clear();
+
   LLVM_DEBUG(if (!Preds.empty()) {
     dbgs() << "[EventTracker] Recording incoming events (merge) from "
               "predecessors:\n";
@@ -701,23 +717,40 @@ void EventTracker::recordIncomings(ArrayRef<const EventTracker *> Preds) {
       continue;
     }
 
-    // Fast path: with a single predecessor, the merged state is the state of
-    // the predecessor, unless records of the same MachineInstr must be
-    // collapsed (e.g. one carried over a backedge and a younger one).
-    if (Preds.size() == 1) {
-      const CounterData &PredCData =
-          Preds.front()->Counters[OldCData.IC->getType()];
-      assert(PredCData.IC == OldCData.IC);
-      if (!hasDuplicateMIs(PredCData)) {
-        // Only false if this tracker is its own predecessor (allowed by
-        // enterBlock).
-        if (&PredCData != &OldCData)
-          OldCData = PredCData;
-        continue;
+    const InstCounterType T = OldCData.IC->getType();
+
+    // Capture the frames of the predecessors before the merge overwrites
+    // anything (this tracker may be one of the Preds).
+    if (RB) {
+      for (const EventTracker *Pred : Preds) {
+        const CounterData &PredCData = Pred->Counters[T];
+        EventTrackerRebaser::CounterEntry &E = RB->Preds[Pred->MBB][T];
+        E.PredClock = PredCData.Clock;
+        E.PredWatermark = PredCData.Watermark;
       }
     }
 
-    mergeIncomings(OldCData, Preds);
+    // Fast path: with a single predecessor, the merged state is the state of
+    // the predecessor, unless records of the same MachineInstr must be
+    // collapsed (e.g. one carried over a backedge and a younger one).
+    const CounterData *SinglePred =
+        Preds.size() == 1 ? &Preds.front()->Counters[T] : nullptr;
+    assert(!SinglePred || SinglePred->IC == OldCData.IC);
+    if (SinglePred && !hasDuplicateMIs(*SinglePred)) {
+      // Only false if this tracker is its own predecessor (allowed by
+      // enterBlock).
+      if (SinglePred != &OldCData)
+        OldCData = *SinglePred;
+    } else {
+      mergeIncomings(OldCData, Preds);
+    }
+
+    // Stamps keep their wait value across the join, whether the counter was
+    // copied (identity: same clock) or merged (rebased on the new clock).
+    if (RB) {
+      for (const EventTracker *Pred : Preds)
+        RB->Preds[Pred->MBB][T].NewClock = OldCData.Clock;
+    }
   }
 
 #ifdef EXPENSIVE_CHECKS
@@ -728,6 +761,26 @@ void EventTracker::recordIncomings(ArrayRef<const EventTracker *> Preds) {
     dbgs() << "[EventTracker] Timeline after recording incomings:\n";
     print(dbgs(), /*IgnoreEmpty=*/true, /*Indent=*/2);
   });
+}
+
+std::optional<EventTrackerCheckpoint>
+EventTrackerRebaser::translate(const MachineBasicBlock &Pred,
+                               EventTrackerCheckpoint PredPoint) const {
+  auto It = Preds.find(&Pred);
+  assert(It != Preds.end() && "not a predecessor of the entered block");
+  const CounterEntry &E = It->second[PredPoint.T];
+
+  // Liveness is checked in the predecessor's frame.
+  if (PredPoint.Stamp <= E.PredWatermark)
+    return std::nullopt;
+
+  // Rebase on the new clock, preserving the wait value. The wait value of a
+  // live stamp is below the predecessor's span (Clock - Watermark), which is
+  // at most the new clock (see mergeIncomings).
+  assert(PredPoint.Stamp <= E.PredClock && "checkpoint is ahead of the clock");
+  uint32_t Wait = E.PredClock - PredPoint.Stamp;
+  assert(Wait < E.NewClock && "checkpoint does not fit in the new frame");
+  return EventTrackerCheckpoint(PredPoint.T, E.NewClock - Wait);
 }
 
 } // namespace AMDGPU

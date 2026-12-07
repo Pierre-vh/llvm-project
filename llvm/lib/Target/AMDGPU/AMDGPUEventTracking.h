@@ -98,6 +98,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/iterator_range.h"
 #include "llvm/MC/MCRegister.h"
+#include <array>
 #include <optional>
 
 namespace llvm {
@@ -237,6 +238,9 @@ private:
   const et_detail::CounterData *CD = nullptr;
 };
 
+class EventTrackerCheckpoint;
+class EventTrackerRebaser;
+
 /// Per-MBB tracking context which tracks the current value (count) of each
 /// instruction counter and the timeline of \ref EventTrackerRecord
 /// for each instruction counter.
@@ -294,7 +298,10 @@ public:
   ///
   /// \param Preds the EventTrackers of the predecessors of the MBB, in any
   /// order. May contain this EventTracker if the MBB is its own predecessor.
-  void enterBlock(ArrayRef<const EventTracker *> Preds);
+  /// \param RB if not null, cleared and filled to translate the checkpoints of
+  /// \p Preds into this tracker (see \ref EventTrackerRebaser).
+  void enterBlock(ArrayRef<const EventTracker *> Preds,
+                  EventTrackerRebaser *RB = nullptr);
 
   /// FIXME: Rewrite docs
   ///
@@ -303,9 +310,20 @@ public:
   /// of \p T ages by \p Increment, and \ref count of \p T grows by
   /// \p Increment, capped at the limit of \p T. The new record's wait value is
   /// 0.
-  void record(InstCounterType T, MachineInstr &MI, bool IsUnique,
-              SingleHWEvent Kind, ArrayRef<MCRegUnit> RegUnits = {},
-              unsigned Increment = 1);
+  ///
+  /// \returns the checkpoint of the new event.
+  EventTrackerCheckpoint record(InstCounterType T, MachineInstr &MI,
+                                bool IsUnique, SingleHWEvent Kind,
+                                ArrayRef<MCRegUnit> RegUnits = {},
+                                unsigned Increment = 1);
+
+  /// \returns the largest wait value N such that waiting for the counter of
+  /// \p CP to reach N or lower guarantees that every event recorded at or
+  /// before \p CP has completed, or std::nullopt if this is already
+  /// guaranteed (\p CP is dead).
+  ///
+  /// \p CP must be valid for this tracker (see \ref EventTrackerCheckpoint).
+  std::optional<unsigned> getWaitValue(EventTrackerCheckpoint CP) const;
 
   /// Set the \ref count of \p T to its limit ( \ref isCapped returns true).
   /// The timeline is unaffected. If the counter isn't tracked or has no limit,
@@ -425,8 +443,9 @@ private:
   bool isCapped(const CounterData &CD) const;
 
   /// Import all records from the predecessor trackers in \p Preds and
-  /// reconcile divergence at joins.
-  void recordIncomings(ArrayRef<const EventTracker *> Preds);
+  /// reconcile divergence at joins. Fills \p RB if not null.
+  void recordIncomings(ArrayRef<const EventTracker *> Preds,
+                       EventTrackerRebaser *RB);
 
   /// Sets \p CD to the merge of the same counter in all of \p Preds: records
   /// of the same MachineInstr are collapsed (see \ref enterBlock). \p CD may
@@ -439,6 +458,80 @@ private:
   /// the counter is untracked. This wastes a bit of space but the added
   /// complexity of worrying about that space isn't worth it.
   SmallVector<CounterData, 0> Counters;
+};
+
+/// An opaque point on the timeline of one counter: the instant at which an
+/// event was recorded (see \ref EventTracker::record). It dies once a
+/// \ref EventTracker::drain guarantees that every event recorded at or before
+/// it has completed.
+///
+/// A checkpoint may only be used with the tracker that created it, until that
+/// tracker's next \ref EventTracker::enterBlock. Across a join, it must be
+/// translated with \ref EventTrackerRebaser::translate. Any other use is
+/// undefined behavior.
+class EventTrackerCheckpoint {
+public:
+  InstCounterType getCounter() const { return T; }
+
+  /// \pre \p Other is of the same counter (asserted) and the same tracker.
+  bool operator==(const EventTrackerCheckpoint &Other) const {
+    assert(T == Other.T && "comparing checkpoints of different counters");
+    return Stamp == Other.Stamp;
+  }
+  bool operator!=(const EventTrackerCheckpoint &Other) const {
+    return !(*this == Other);
+  }
+
+  /// \returns true if this checkpoint is older than \p Other.
+  /// \pre \p Other is of the same counter (asserted) and the same tracker.
+  bool operator<(const EventTrackerCheckpoint &Other) const {
+    assert(T == Other.T && "comparing checkpoints of different counters");
+    return Stamp < Other.Stamp;
+  }
+
+private:
+  friend class EventTracker;
+  friend class EventTrackerRebaser;
+  EventTrackerCheckpoint(InstCounterType T, uint32_t Stamp)
+      : T(T), Stamp(Stamp) {}
+
+  // NOTE: A frame id, stored here and in the tracker and renewed on each
+  // enterBlock, would catch a checkpoint used with the wrong tracker.
+  InstCounterType T;
+  /// Value of the counter's clock at the checkpoint.
+  uint32_t Stamp;
+};
+
+/// Translates \ref EventTrackerCheckpoint "checkpoints" of predecessor trackers
+/// into checkpoints of the tracker that entered the block. Filled by
+/// \ref EventTracker::enterBlock. Owns its data, so it stays valid after the
+/// predecessors change (including when the block is its own predecessor).
+class EventTrackerRebaser {
+public:
+  /// \returns the checkpoint of the entered block's tracker that matches
+  /// \p PredPoint, a checkpoint of the tracker of \p Pred, or std::nullopt
+  /// if \p PredPoint was dead in \p Pred (all its events had completed).
+  ///
+  /// \p PredPoint must be valid for \p Pred's tracker at the time of the
+  /// \ref EventTracker::enterBlock call that filled this rebaser (see
+  /// \ref EventTrackerCheckpoint).
+  std::optional<EventTrackerCheckpoint>
+  translate(const MachineBasicBlock &Pred,
+            EventTrackerCheckpoint PredPoint) const;
+
+private:
+  friend class EventTracker;
+
+  /// How to translate stamps of one counter of one predecessor.
+  struct CounterEntry {
+    uint32_t PredClock = 0;
+    uint32_t PredWatermark = 0;
+    uint32_t NewClock = 0;
+  };
+  using PredEntry = std::array<CounterEntry, NUM_INST_CNTS>;
+
+  /// 4 inline buckets hold up to 2 predecessors without allocating.
+  SmallDenseMap<const MachineBasicBlock *, PredEntry, 4> Preds;
 };
 
 } // namespace AMDGPU

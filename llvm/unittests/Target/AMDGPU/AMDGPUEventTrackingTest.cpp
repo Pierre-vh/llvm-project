@@ -49,13 +49,15 @@ public:
     return *Entry;
   }
 
-  /// \returns the tracker of \p MBB after entering it.
-  EventTracker &enterBlock(const MachineBasicBlock &MBB) {
+  /// \returns the tracker of \p MBB after entering it. Fills \p RB if not
+  /// null.
+  EventTracker &enterBlock(const MachineBasicBlock &MBB,
+                           EventTrackerRebaser *RB = nullptr) {
     EventTracker &ET = getTracker(MBB);
     SmallVector<const EventTracker *, 4> Preds;
     for (const MachineBasicBlock *P : MBB.predecessors())
       Preds.push_back(&getTracker(*P));
-    ET.enterBlock(Preds);
+    ET.enterBlock(Preds, RB);
     return ET;
   }
 
@@ -698,7 +700,7 @@ body:             |
   }));
 }
 
-/// Check that the count of a counter stops at its limit minus 1, while the
+/// Check that the count of a counter stops at its limit, while the
 /// timeline keeps growing and record wait values keep increasing.
 TEST_F(AMDGPUGFX12EventTrackingTest, CountCappedAtLimit) {
   StringRef MIR = R"(
@@ -725,14 +727,14 @@ body:             |
   const SingleHWEvent Ev = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
 
   // Fill the counter up to just before the cap.
-  for (unsigned I = 0; I < Limit - 2; ++I)
+  for (unsigned I = 0; I < Limit - 1; ++I)
     ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev);
-  EXPECT_EQ(ET.count(AMDGPU::LOAD_CNT), Limit - 2);
+  EXPECT_EQ(ET.count(AMDGPU::LOAD_CNT), Limit - 1);
   EXPECT_FALSE(ET.isCapped(AMDGPU::LOAD_CNT));
 
   // One more event reaches the cap.
   ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev);
-  EXPECT_EQ(ET.count(AMDGPU::LOAD_CNT), Limit - 1);
+  EXPECT_EQ(ET.count(AMDGPU::LOAD_CNT), Limit);
   EXPECT_TRUE(ET.isCapped(AMDGPU::LOAD_CNT));
 
   // Further events no longer increment the count, but are still recorded and
@@ -740,10 +742,10 @@ body:             |
   constexpr unsigned Extra = 5;
   for (unsigned I = 0; I < Extra; ++I)
     ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev);
-  EXPECT_EQ(ET.count(AMDGPU::LOAD_CNT), Limit - 1);
+  EXPECT_EQ(ET.count(AMDGPU::LOAD_CNT), Limit);
   EXPECT_TRUE(ET.isCapped(AMDGPU::LOAD_CNT));
 
-  const unsigned NumRecords = Limit - 1 + Extra;
+  const unsigned NumRecords = Limit + Extra;
   {
     auto LoadCnt = TrackerRecordsChecker(ET, AMDGPU::LOAD_CNT);
     ASSERT_EQ(LoadCnt.size(), NumRecords);
@@ -769,13 +771,13 @@ body:             |
   // The counter can be capped again afterwards.
   for (unsigned I = 0; I < Limit; ++I)
     ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev);
-  EXPECT_EQ(ET.count(AMDGPU::LOAD_CNT), Limit - 1);
+  EXPECT_EQ(ET.count(AMDGPU::LOAD_CNT), Limit);
   EXPECT_TRUE(ET.isCapped(AMDGPU::LOAD_CNT));
 }
 
 /// Check that an event with an increment of 2 (V_WMMA_SCALE on VA_VDST) ages
 /// the older records by 2 and raises the count by 2, while the new record's
-/// wait value is 0. The count still stops at its limit minus 1.
+/// wait value is 0. The count still stops at its limit.
 TEST_F(AMDGPUGFX12EventTrackingTest, RecordIncrement) {
   StringRef MIR = R"(
 name:            RecordIncrement
@@ -826,12 +828,12 @@ body:             |
 
   // Fill the counter up to 1 below the cap, then go over it with an increment
   // of 2: the count is clamped to the cap.
-  while (ET.count(AMDGPU::LOAD_CNT) < Limit - 2)
+  while (ET.count(AMDGPU::LOAD_CNT) < Limit - 1)
     ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev);
   EXPECT_FALSE(ET.isCapped(AMDGPU::LOAD_CNT));
   ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev, /*RegUnits=*/{},
             /*Increment=*/2);
-  EXPECT_EQ(ET.count(AMDGPU::LOAD_CNT), Limit - 1);
+  EXPECT_EQ(ET.count(AMDGPU::LOAD_CNT), Limit);
   EXPECT_TRUE(ET.isCapped(AMDGPU::LOAD_CNT));
 
   // Once capped, the count no longer moves, but older records still age by 2.
@@ -841,7 +843,7 @@ body:             |
             /*Increment=*/2);
   {
     auto LoadCnt = TrackerRecordsChecker(ET, AMDGPU::LOAD_CNT);
-    EXPECT_EQ(LoadCnt.getCount(), Limit - 1);
+    EXPECT_EQ(LoadCnt.getCount(), Limit);
     EXPECT_EQ(LoadCnt.front().WaitValue, OldestWait + 2);
     EXPECT_EQ(LoadCnt.back().WaitValue, 0u);
   }
@@ -851,7 +853,7 @@ body:             |
 }
 
 /// Check that drainCappedRecords only acts on capped counters, removes exactly
-/// the records whose wait value is at or above the cap (Limit - 1), and leaves
+/// the records whose wait value is at or above the cap (the limit), and leaves
 /// the count and the younger records untouched.
 TEST_F(AMDGPUGFX12EventTrackingTest, DrainCappedRecords) {
   StringRef MIR = R"(
@@ -871,8 +873,8 @@ body:             |
 
   EventTracker &ET = enterBlock(BB0);
   const unsigned Limit = getCounter(AMDGPU::LOAD_CNT, Counters).getLimit();
-  const unsigned Cap = Limit - 1;
-  ASSERT_GT(Limit, 2u);
+  const unsigned Cap = Limit;
+  ASSERT_GT(Limit, 3u);
   const SingleHWEvent Ev = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
 
   // Not capped: nothing is removed.
@@ -944,7 +946,7 @@ body:             |
   MachineInstr &Load = BB0.front();
 
   EventTracker &ET = enterBlock(BB0);
-  const unsigned Cap = getCounter(AMDGPU::LOAD_CNT, Counters).getLimit() - 1;
+  const unsigned Cap = getCounter(AMDGPU::LOAD_CNT, Counters).getLimit();
   const SingleHWEvent Ev = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
   ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev);
   ET.record(LOAD_CNT, Load, /*IsUnique=*/false, Ev);
@@ -1058,7 +1060,7 @@ TEST_F(AMDGPUGFX12EventTrackingTest, IndeterminateAndDrain) {
   MachineInstr &Load = BB0.front();
 
   EventTracker &ET = enterBlock(BB0);
-  const unsigned Cap = getCounter(AMDGPU::STORE_CNT, Counters).getLimit() - 1;
+  const unsigned Cap = getCounter(AMDGPU::STORE_CNT, Counters).getLimit();
 
   // Indeterminate with an empty timeline (e.g. unknown stores at entry).
   ET.markIndeterminate(AMDGPU::STORE_CNT);
@@ -1730,6 +1732,260 @@ body:             |
         {AMDGPU::GLOBAL_LOAD_DWORD, 0},
     }));
   }
+}
+
+using Checkpoint = EventTrackerCheckpoint;
+
+/// The checkpoint returned by record has the wait value of the new record,
+/// and ages with later records.
+TEST_F(AMDGPUGFX12EventTrackingTest, CheckpointFromRecord) {
+  ASSERT_TRUE(parseMIR(ThreeLoadsMIR));
+  MachineFunction &MF = getMF("ThreeLoads");
+  MachineBasicBlock &BB0 = *MF.getBlockNumbered(0);
+  MachineInstr &A = BB0.front();
+  MachineInstr &B = *std::next(BB0.begin());
+  MachineInstr &C = *std::next(BB0.begin(), 2);
+
+  constexpr InstCounterType T = AMDGPU::LOAD_CNT;
+  const SingleHWEvent Read = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
+
+  EventTracker &ET = enterBlock(BB0);
+  Checkpoint PA = ET.record(T, A, /*IsUnique=*/false, Read, keepUnits(RU(1)));
+  EXPECT_EQ(PA.getCounter(), T);
+  EXPECT_EQ(ET.getWaitValue(PA), 0u);
+
+  Checkpoint PB = ET.record(T, B, /*IsUnique=*/false, Read, keepUnits(RU(2)));
+  Checkpoint PC = ET.record(T, C, /*IsUnique=*/false, Read, keepUnits(RU(3)),
+                            /*Increment=*/3);
+  EXPECT_EQ(ET.getWaitValue(PA), 4u);
+  EXPECT_EQ(ET.getWaitValue(PB), 3u);
+  EXPECT_EQ(ET.getWaitValue(PC), 0u);
+  // Same wait values as the records.
+  EXPECT_EQ(ET.getWaitValue(PA), ET.getWaitValueForYoungest(T, RU(1)));
+  EXPECT_EQ(ET.getWaitValue(PB), ET.getWaitValueForYoungest(T, RU(2)));
+
+  EXPECT_TRUE(PA < PB);
+  EXPECT_TRUE(PB < PC);
+  EXPECT_FALSE(PB < PA);
+  EXPECT_FALSE(PA < PA);
+  EXPECT_TRUE(PA == PA);
+  EXPECT_TRUE(PA != PB);
+  EXPECT_EQ(std::max(PA, PC), PC);
+}
+
+/// A drain kills the checkpoints of the events it guarantees completed.
+TEST_F(AMDGPUGFX12EventTrackingTest, CheckpointDrain) {
+  ASSERT_TRUE(parseMIR(ThreeLoadsMIR));
+  MachineFunction &MF = getMF("ThreeLoads");
+  MachineBasicBlock &BB0 = *MF.getBlockNumbered(0);
+  MachineInstr &A = BB0.front();
+  MachineInstr &B = *std::next(BB0.begin());
+  MachineInstr &C = *std::next(BB0.begin(), 2);
+
+  constexpr InstCounterType T = AMDGPU::LOAD_CNT;
+  const SingleHWEvent Read = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
+
+  EventTracker &ET = enterBlock(BB0);
+  Checkpoint PA = ET.record(T, A, /*IsUnique=*/false, Read);
+  Checkpoint PB = ET.record(T, B, /*IsUnique=*/false, Read);
+  Checkpoint PC = ET.record(T, C, /*IsUnique=*/false, Read);
+
+  // Draining above the count kills nothing.
+  ET.drain(T, 5);
+  EXPECT_EQ(ET.getWaitValue(PA), 2u);
+
+  ET.drain(T, 1);
+  EXPECT_EQ(ET.getWaitValue(PA), std::nullopt);
+  EXPECT_EQ(ET.getWaitValue(PB), std::nullopt);
+  EXPECT_EQ(ET.getWaitValue(PC), 0u);
+
+  // Other counters are unaffected.
+  Checkpoint PS = ET.record(AMDGPU::STORE_CNT, A, /*IsUnique=*/false,
+                            SingleHWEvent::encode(HWEvents::VMEM_WRITE_ACCESS));
+  ET.drain(T);
+  EXPECT_EQ(ET.getWaitValue(PC), std::nullopt);
+  EXPECT_EQ(ET.getWaitValue(PS), 0u);
+
+  // A checkpoint taken after a full drain is live, older ones stay dead.
+  Checkpoint PA2 = ET.record(T, A, /*IsUnique=*/false, Read);
+  EXPECT_EQ(ET.getWaitValue(PA2), 0u);
+  EXPECT_EQ(ET.getWaitValue(PA), std::nullopt);
+  EXPECT_TRUE(PC < PA2);
+}
+
+/// A checkpoint outlives its record when the record is removed without a
+/// guarantee on older events (drainIf).
+TEST_F(AMDGPUGFX12EventTrackingTest, CheckpointOutlivesRecord) {
+  ASSERT_TRUE(parseMIR(ThreeLoadsMIR));
+  MachineFunction &MF = getMF("ThreeLoads");
+  MachineBasicBlock &BB0 = *MF.getBlockNumbered(0);
+  MachineInstr &A = BB0.front();
+  MachineInstr &B = *std::next(BB0.begin());
+
+  constexpr InstCounterType T = AMDGPU::LOAD_CNT;
+  const SingleHWEvent Read = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
+
+  EventTracker &ET = enterBlock(BB0);
+  Checkpoint PA = ET.record(T, A, /*IsUnique=*/false, Read, keepUnits(RU(1)));
+  ET.record(T, B, /*IsUnique=*/false, Read, keepUnits(RU(2)));
+  ET.drainIf(T, [&](const EventTrackerRecord &R) { return R.getMI() == &A; });
+  ASSERT_EQ(ET.getWaitValueForYoungest(T, RU(1)), std::nullopt);
+  EXPECT_EQ(ET.getWaitValue(PA), 1u);
+}
+
+/// Checkpoints are translated through a single-predecessor join (copy) and
+/// a two-predecessor join (merge), keeping their wait value in each
+/// predecessor.
+TEST_F(AMDGPUGFX12EventTrackingTest, CheckpointDiamond) {
+  StringRef MIR = R"(
+name:            CheckpointDiamond
+body:             |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $vgpr4_vgpr5, $vgpr6_vgpr7, $vgpr8_vgpr9, $vgpr10_vgpr11, $scc
+    $vgpr4 = GLOBAL_LOAD_DWORD $vgpr4_vgpr5, 0, 0, implicit $exec
+    S_CBRANCH_SCC1 %bb.2, implicit $scc
+    S_BRANCH %bb.1
+
+  bb.1:
+    successors: %bb.3
+    liveins: $vgpr6_vgpr7
+    $vgpr6 = GLOBAL_LOAD_DWORD $vgpr6_vgpr7, 0, 0, implicit $exec
+    S_BRANCH %bb.3
+
+  bb.2:
+    successors: %bb.3
+    liveins: $vgpr8_vgpr9, $vgpr10_vgpr11
+    $vgpr8 = GLOBAL_LOAD_DWORD $vgpr8_vgpr9, 0, 0, implicit $exec
+    $vgpr10 = GLOBAL_LOAD_DWORD $vgpr10_vgpr11, 0, 0, implicit $exec
+    S_BRANCH %bb.3
+
+  bb.3:
+    S_ENDPGM 0
+...
+)";
+  ASSERT_TRUE(parseMIR(MIR));
+  MachineFunction &MF = getMF("CheckpointDiamond");
+  MachineBasicBlock &BB0 = *MF.getBlockNumbered(0);
+  MachineBasicBlock &BB1 = *MF.getBlockNumbered(1);
+  MachineBasicBlock &BB2 = *MF.getBlockNumbered(2);
+  MachineBasicBlock &BB3 = *MF.getBlockNumbered(3);
+  MachineInstr &A = BB0.front();
+  MachineInstr &B = BB1.front();
+  MachineInstr &C = BB2.front();
+  MachineInstr &D = *std::next(BB2.begin());
+
+  constexpr InstCounterType T = AMDGPU::LOAD_CNT;
+  const SingleHWEvent Read = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
+
+  Checkpoint PA0 = enterBlock(BB0).record(T, A, /*IsUnique=*/false, Read);
+
+  EventTrackerRebaser RB1;
+  EventTracker &ET1 = enterBlock(BB1, &RB1);
+  std::optional<Checkpoint> PA1 = RB1.translate(BB0, PA0);
+  ASSERT_TRUE(PA1);
+  EXPECT_EQ(ET1.getWaitValue(*PA1), 0u);
+  Checkpoint PB1 = ET1.record(T, B, /*IsUnique=*/false, Read);
+  EXPECT_EQ(ET1.getWaitValue(*PA1), 1u);
+
+  EventTrackerRebaser RB2;
+  EventTracker &ET2 = enterBlock(BB2, &RB2);
+  std::optional<Checkpoint> PA2 = RB2.translate(BB0, PA0);
+  ASSERT_TRUE(PA2);
+  ET2.record(T, C, /*IsUnique=*/false, Read);
+  Checkpoint PD2 = ET2.record(T, D, /*IsUnique=*/false, Read);
+  EXPECT_EQ(ET2.getWaitValue(*PA2), 2u);
+
+  // bb.1: A = 1, B = 0. bb.2: A = 2, C = 1, D = 0.
+  EventTrackerRebaser RB3;
+  EventTracker &ET3 = enterBlock(BB3, &RB3);
+  std::optional<Checkpoint> PA31 = RB3.translate(BB1, *PA1);
+  std::optional<Checkpoint> PA32 = RB3.translate(BB2, *PA2);
+  std::optional<Checkpoint> PB3 = RB3.translate(BB1, PB1);
+  std::optional<Checkpoint> PD3 = RB3.translate(BB2, PD2);
+  ASSERT_TRUE(PA31 && PA32 && PB3 && PD3);
+  EXPECT_EQ(ET3.getWaitValue(*PA31), 1u);
+  EXPECT_EQ(ET3.getWaitValue(*PA32), 2u);
+  EXPECT_EQ(ET3.getWaitValue(*PB3), 0u);
+  EXPECT_EQ(ET3.getWaitValue(*PD3), 0u);
+  // The youngest of the translations is the one that is safe on both paths,
+  // and matches the merged record of A.
+  EXPECT_TRUE(*PA32 < *PA31);
+  EXPECT_EQ(std::max(*PA31, *PA32), *PA31);
+  EXPECT_TRUE(*PB3 == *PD3);
+
+  // Translated checkpoints age with the merged frame.
+  ET3.record(T, A, /*IsUnique=*/false, Read);
+  EXPECT_EQ(ET3.getWaitValue(*PA31), 2u);
+  EXPECT_EQ(ET3.getWaitValue(*PB3), 1u);
+
+  // Re-entering bb.3 refills the rebaser; a predecessor drain kills the
+  // checkpoints of that predecessor only.
+  ET2.drain(T, 1);
+  enterBlock(BB3, &RB3);
+  EXPECT_TRUE(RB3.translate(BB1, *PA1));
+  EXPECT_FALSE(RB3.translate(BB2, *PA2));
+  EXPECT_TRUE(RB3.translate(BB2, PD2));
+}
+
+/// A block that is its own predecessor: the rebaser captures the frame of the
+/// previous visit before enterBlock overwrites it.
+TEST_F(AMDGPUGFX12EventTrackingTest, CheckpointSelfLoop) {
+  StringRef MIR = R"(
+name:            CheckpointSelfLoop
+body:             |
+  bb.0:
+    successors: %bb.1
+    liveins: $vgpr4_vgpr5, $vgpr6_vgpr7, $scc
+
+  bb.1:
+    successors: %bb.1, %bb.2
+    liveins: $vgpr4_vgpr5, $vgpr6_vgpr7, $scc
+    $vgpr4 = GLOBAL_LOAD_DWORD $vgpr4_vgpr5, 0, 0, implicit $exec
+    $vgpr6 = GLOBAL_LOAD_DWORD $vgpr6_vgpr7, 0, 0, implicit $exec
+    S_CBRANCH_SCC1 %bb.1, implicit $scc
+    S_BRANCH %bb.2
+
+  bb.2:
+    S_ENDPGM 0
+...
+)";
+  ASSERT_TRUE(parseMIR(MIR));
+  MachineFunction &MF = getMF("CheckpointSelfLoop");
+  MachineBasicBlock &BB0 = *MF.getBlockNumbered(0);
+  MachineBasicBlock &BB1 = *MF.getBlockNumbered(1);
+  MachineInstr &A = BB1.front();
+  MachineInstr &B = *std::next(BB1.begin());
+
+  constexpr InstCounterType T = AMDGPU::LOAD_CNT;
+  const SingleHWEvent Read = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
+
+  enterBlock(BB0);
+  EventTrackerRebaser RB;
+  EventTracker &ET = enterBlock(BB1, &RB);
+  Checkpoint PA = ET.record(T, A, /*IsUnique=*/false, Read);
+  Checkpoint PB = ET.record(T, B, /*IsUnique=*/false, Read);
+  Checkpoint PB2 = ET.record(T, B, /*IsUnique=*/false, Read);
+  // Kill A: the merge rebases bb.1 on a smaller clock (live span of 2).
+  ET.drain(T, 2);
+
+  enterBlock(BB1, &RB);
+  EXPECT_FALSE(RB.translate(BB1, PA));
+  std::optional<Checkpoint> NewPB = RB.translate(BB1, PB);
+  std::optional<Checkpoint> NewPB2 = RB.translate(BB1, PB2);
+  ASSERT_TRUE(NewPB && NewPB2);
+  EXPECT_EQ(ET.getWaitValue(*NewPB), 1u);
+  EXPECT_EQ(ET.getWaitValue(*NewPB2), 0u);
+  // The merged record of B is the youngest one.
+  EXPECT_TRUE(TrackerRecordsChecker(ET, T).hasRecords({
+      {AMDGPU::GLOBAL_LOAD_DWORD, 0},
+  }));
+
+  // The translated checkpoints live in the new frame.
+  Checkpoint PA3 = ET.record(T, A, /*IsUnique=*/false, Read);
+  EXPECT_EQ(ET.getWaitValue(*NewPB), 2u);
+  EXPECT_TRUE(*NewPB < *NewPB2);
+  EXPECT_TRUE(*NewPB2 < PA3);
 }
 
 } // namespace
