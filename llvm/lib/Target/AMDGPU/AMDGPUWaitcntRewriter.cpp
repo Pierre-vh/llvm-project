@@ -154,8 +154,6 @@ bool WaitcntRewriter::reusePreGFX12(MachineBasicBlock::instr_iterator Begin,
       continue;
 
     switch (SIInstrInfo::getNonSoftWaitcntOpcode(II.getOpcode())) {
-    case AMDGPU::WAIT_ASYNCMARK: // keep as comment in output
-      break;
     case AMDGPU::S_WAITCNT:
     case AMDGPU::S_WAITCNT_VSCNT: {
       bool IsVsCnt = SIInstrInfo::getNonSoftWaitcntOpcode(II.getOpcode()) ==
@@ -234,8 +232,7 @@ bool WaitcntRewriter::reuseGFX12Plus(MachineBasicBlock::instr_iterator Begin,
 
     unsigned Opcode = SIInstrInfo::getNonSoftWaitcntOpcode(II.getOpcode());
     switch (Opcode) {
-    case AMDGPU::S_WAITCNT:      // legacy waits
-    case AMDGPU::WAIT_ASYNCMARK: // keep as comment in output
+    case AMDGPU::S_WAITCNT: // legacy waits
       break;
     case AMDGPU::S_WAITCNT_lds_direct:
       II.eraseFromParent();

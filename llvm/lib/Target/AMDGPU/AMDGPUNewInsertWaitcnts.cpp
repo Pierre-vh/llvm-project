@@ -165,24 +165,21 @@ private:
   /// \param MI a MachineInstr, or nullptr to indicate the end of the MBB.
   /// \param Preceding Waits that precede \p MI
   /// \param ExtraWait Extra wait to take into account.
-  /// \param[out] NumAsyncMarksToErase set to the number of oldest async marks
-  /// that the WAIT_ASYNCMARKs of \p Preceding consume (see
-  /// \ref getAsyncMarkWaits).
   /// \param[out] ApplyOnly If not null, set to the waits that must be applied
   /// to \p S but not emitted (see the X_CNT handling of VMEM accesses).
   /// \returns everything to wait for before \p MI; this also includes
   /// \ref getWaitsRequiredBy
   Waitcnt getWaitsBefore(const State &S, const MachineInstr *MI,
                          const PrecedingWaits &Preceding, Waitcnt ExtraWait,
-                         unsigned &NumAsyncMarksToErase,
                          Waitcnt *ApplyOnly = nullptr);
 
-  /// Port of determineAsyncWait. \returns the wait of the WAIT_ASYNCMARK
-  /// operands \p Ns, in program order, given \p S. Each operand N waits for
-  /// all but the N youngest remaining marks and consumes the waited ones.
-  /// \param[out] NumToErase set to the number of oldest marks consumed.
-  Waitcnt getAsyncMarkWaits(const State &S, ArrayRef<unsigned> Ns,
-                            unsigned &NumToErase) const;
+  /// Port of determineAsyncWait. \returns the wait of WAIT_ASYNCMARK(\p N)
+  /// given \p S: wait for all but the \p N youngest remaining marks.
+  /// \param[in,out] NumConsumed the number of oldest marks of \p S already
+  /// consumed by earlier WAIT_ASYNCMARKs, which are not erased yet. Increased
+  /// by the number of marks this one consumes.
+  Waitcnt getAsyncMarkWait(const State &S, unsigned N,
+                           unsigned &NumConsumed) const;
 
   /// Removes from \p Update the X_CNT and VM_VSRC waits implied by other waits
   /// of \p Check (which includes \p Update). All waits of \p Check are
@@ -539,9 +536,11 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsAtEnd(
   return W;
 }
 
-Waitcnt AMDGPUNewInsertWaitcnts::getWaitsBefore(
-    const State &S, const MachineInstr *MI, const PrecedingWaits &Preceding,
-    Waitcnt ExtraWait, unsigned &NumAsyncMarksToErase, Waitcnt *ApplyOnly) {
+Waitcnt AMDGPUNewInsertWaitcnts::getWaitsBefore(const State &S,
+                                                const MachineInstr *MI,
+                                                const PrecedingWaits &Preceding,
+                                                Waitcnt ExtraWait,
+                                                Waitcnt *ApplyOnly) {
   // The waits are kept in two parts until the end:
   //  - Kept: hard waits already in the code, and soft ones at -O0 (SIW:1677).
   //    Never simplified.
@@ -583,9 +582,6 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsBefore(
     });
   }
 
-  Rest = Rest.combined(
-      getAsyncMarkWaits(S, Preceding.AsyncMarkWaits, NumAsyncMarksToErase));
-
   // A partial wait on a counter that needs a wait for 0 would be skipped by
   // applyWait, leaving the dependency in flight. Waits already in the code
   // (Preceding) are exempt: they come from the input and are not relied upon.
@@ -597,34 +593,28 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsBefore(
   return Kept.combined(Rest);
 }
 
-Waitcnt AMDGPUNewInsertWaitcnts::getAsyncMarkWaits(const State &S,
-                                                   ArrayRef<unsigned> Ns,
-                                                   unsigned &NumToErase) const {
-  const ArrayRef<AsyncMarkState::Snapshot> Marks = S.Async.Marks;
-  // The marks left after the operands visited so far.
-  size_t Size = Marks.size();
+Waitcnt AMDGPUNewInsertWaitcnts::getAsyncMarkWait(const State &S, unsigned N,
+                                                  unsigned &NumConsumed) const {
+  // Marks are consumed from the front.
+  const ArrayRef<AsyncMarkState::Snapshot> Marks =
+      ArrayRef(S.Async.Marks).drop_front(NumConsumed);
+
+  // Older marks may have been dropped at a join: make sure that a wait is
+  // still generated (SIW:1382-1389).
+  if (Marks.size() == AsyncMarkState::MaxMarks)
+    N = std::min(N, AsyncMarkState::MaxMarks - 1);
+  if (Marks.size() <= N)
+    return {};
+
   Waitcnt W;
-  for (unsigned N : Ns) {
-    // Older marks may have been dropped at a join: make sure that a wait is
-    // still generated (SIW:1382-1389).
-    if (Size == AsyncMarkState::MaxMarks)
-      N = std::min(N, AsyncMarkState::MaxMarks - 1);
-    if (Size <= N)
+  const AsyncMarkState::Snapshot &Mark = Marks[Marks.size() - N - 1];
+  for (auto [T, CP] : zip_equal(AsyncMarkState::Counters, Mark)) {
+    if (!CP)
       continue;
-
-    // Marks are erased from the front, so the remaining ones are the last
-    // Size marks.
-    const AsyncMarkState::Snapshot &Mark = Marks[Marks.size() - N - 1];
-    for (auto [T, CP] : zip_equal(AsyncMarkState::Counters, Mark)) {
-      if (!CP)
-        continue;
-      if (std::optional<unsigned> WaitValue = S.ET.getWaitValue(*CP))
-        W.add(T, waitFor(S, T, *WaitValue));
-    }
-    Size = N;
+    if (std::optional<unsigned> WaitValue = S.ET.getWaitValue(*CP))
+      W.add(T, waitFor(S, T, *WaitValue));
   }
-
-  NumToErase = Marks.size() - Size;
+  NumConsumed += Marks.size() - N;
   return W;
 }
 
@@ -1416,12 +1406,24 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
   PrecedingWaits Preceding;
   PendingWaitAfter PWA;
 
+  // The wait of the WAIT_ASYNCMARKs preceding the current instruction, and the
+  // number of async marks they consume. The marks are only erased once the
+  // wait is applied, so that S.Async stays consistent with S.ET.
+  Waitcnt AsyncMarkWait;
+  unsigned NumAsyncMarksToErase = 0;
+
   // The entry wait is folded into the first decision point: the first
   // instruction that is neither a wait nor a meta instruction, or the end of
   // the block if there is none.
   bool NeedsEntryWait = IsEntryWithWaits;
 
   for (MachineInstr &MI : MBB.instrs()) {
+    if (MI.getOpcode() == AMDGPU::WAIT_ASYNCMARK) {
+      AsyncMarkWait = AsyncMarkWait.combined(
+          getAsyncMarkWait(S, MI.getOperand(0).getImm(), NumAsyncMarksToErase));
+      continue;
+    }
+
     if (isWaitInstr(MI, IsExpertMode)) {
       Preceding.add(MI, IV);
       continue;
@@ -1447,7 +1449,7 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
     // it as a "wait-after", but instead of adding a new kind of wait point for
     // that, we just carry it and add it to the "wait-before" of the next
     // instruction (or the block end wait).
-    Waitcnt Extra = PWA.W;
+    Waitcnt Extra = PWA.W.combined(AsyncMarkWait);
     if (NeedsEntryWait) {
       Extra = Extra.combined(getEntryWait());
       WP.IsEntryWait = true;
@@ -1466,9 +1468,7 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
     // Check the instruction dependencies and add necessary waitcnts
     // before it.
     Waitcnt ApplyOnly;
-    unsigned NumAsyncMarksToErase = 0;
-    Waitcnt W = getWaitsBefore(S, &MI, Preceding, Extra, NumAsyncMarksToErase,
-                               &ApplyOnly);
+    Waitcnt W = getWaitsBefore(S, &MI, Preceding, Extra, &ApplyOnly);
 
     // From here on now, we'll change the TL by applying waits and adding new
     // events. Disable the PerInstCache so it cannot go stale.
@@ -1506,20 +1506,21 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
       WP.RecomputeVCCZ = true;
 
     Preceding = {};
+    AsyncMarkWait = {};
+    NumAsyncMarksToErase = 0;
     PWA = {removeNoOpWaits(S, getWaitsForcedAfter(MI)),
            TII.isAlwaysGDS(MI.getOpcode())};
   }
 
   // This handles MBBs without terminators (fall-through).
   if (MBB.getFirstTerminator() == MBB.end()) { // fallthrough block
-    Waitcnt Extra = PWA.W.combined(getWaitsAtEnd(S, MBB, ForceDrain));
+    Waitcnt Extra = PWA.W.combined(AsyncMarkWait)
+                        .combined(getWaitsAtEnd(S, MBB, ForceDrain));
 
     if (NeedsEntryWait) // entry block with only waits and meta instructions
       Extra = Extra.combined(getEntryWait());
 
-    unsigned NumAsyncMarksToErase = 0;
-    Waitcnt W = getWaitsBefore(S, /*MI=*/nullptr, Preceding, Extra,
-                               NumAsyncMarksToErase);
+    Waitcnt W = getWaitsBefore(S, /*MI=*/nullptr, Preceding, Extra);
     applyWait(S, W);
     S.Async.eraseOldestMarks(NumAsyncMarksToErase);
     if (ForceDrain.contains(&MBB)) {

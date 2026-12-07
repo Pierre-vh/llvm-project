@@ -71,20 +71,20 @@ bool isNextNonMetaEndpgm(MachineBasicBlock &MBB,
 /// this pass and must be left alone.
 bool isWaitInstr(const MachineInstr &MI, bool IsExpertMode);
 
-// ASYNCMARK and WAIT_ASYNCMARK are meta instructions that emit no hardware
-// code but still need to be processed by this pass for async vmcnt tracking.
-/// TODO docs
+/// \returns true if \p MI is a meta instruction other than ASYNCMARK, which
+/// records events (see AsyncMarkState). WAIT_ASYNCMARK is included: it emits
+/// no hardware code, so it neither breaks up the preceding waits of an
+/// instruction nor is rewritten. Its wait is handled by the pass itself.
+/// Note: SIW:121-129 excludes both.
 bool isNonWaitcntMetaInst(const MachineInstr &MI);
 
 /// \returns the waits performed by the wait instruction \p MI (soft or hard)
 /// on a target with ISA version \p IV.
 /// \pre isWaitInstr(MI) and \p MI is not S_WAITCNT_lds_direct, whose wait
 /// depends on the pending LDS DMAs.
-/// WAIT_ASYNCMARK decodes to no wait: its wait depends on the async marks
-/// pending before it (see \ref PrecedingWaits). Legacy S_WAITCNT on gfx12+
-/// decodes to no wait. S_WAITCNT_DEPCTR decodes its VA_VDST field into both
-/// VA_VDST_RD and VA_VDST_WR, and its VM_VSRC field into VM_VSRC. Its other
-/// fields are ignored.
+/// Legacy S_WAITCNT on gfx12+ decodes to no wait. S_WAITCNT_DEPCTR decodes its
+/// VA_VDST field into both VA_VDST_RD and VA_VDST_WR, and its VM_VSRC field
+/// into VM_VSRC. Its other fields are ignored.
 Waitcnt decode(const MachineInstr &MI, const IsaVersion &IV);
 
 /// \returns the start of the preceding waits of \p It: the maximal sequence of
@@ -100,8 +100,6 @@ getPrecedingWaitsBegin(MachineBasicBlock &MBB,
 struct PrecedingWaits {
   Waitcnt CombinedWaits;
   SmallVector<Waitcnt> SoftWaits;
-  /// Operands of the WAIT_ASYNCMARK instructions, in program order.
-  SmallVector<unsigned, 1> AsyncMarkWaits;
   bool SeenLDSDirectWait = false;
 
   /// Add a wait instr \p MI, decoded for ISA version \p IV.

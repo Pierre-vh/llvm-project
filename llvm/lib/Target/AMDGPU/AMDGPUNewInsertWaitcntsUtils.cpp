@@ -86,7 +86,6 @@ bool isWaitInstr(const MachineInstr &MI, bool IsExpertMode) {
   case AMDGPU::S_WAIT_LOADCNT_DSCNT:
   case AMDGPU::S_WAIT_STORECNT_DSCNT:
   case AMDGPU::S_WAITCNT_lds_direct:
-  case AMDGPU::WAIT_ASYNCMARK:
     return true;
   case AMDGPU::S_WAITCNT_DEPCTR:
     // SIW:3084
@@ -100,13 +99,7 @@ bool isWaitInstr(const MachineInstr &MI, bool IsExpertMode) {
 }
 
 bool isNonWaitcntMetaInst(const MachineInstr &MI) {
-  switch (MI.getOpcode()) {
-  case AMDGPU::ASYNCMARK:
-  case AMDGPU::WAIT_ASYNCMARK:
-    return false;
-  default:
-    return MI.isMetaInstruction();
-  }
+  return MI.isMetaInstruction() && MI.getOpcode() != AMDGPU::ASYNCMARK;
 }
 
 Waitcnt decode(const MachineInstr &MI, const IsaVersion &IV) {
@@ -142,8 +135,6 @@ Waitcnt decode(const MachineInstr &MI, const IsaVersion &IV) {
     W.set(VM_VSRC, DepCtr::decodeFieldVmVsrc(Enc));
     return W;
   }
-  case AMDGPU::WAIT_ASYNCMARK:
-    return W;
   case AMDGPU::S_WAITCNT_lds_direct:
     llvm_unreachable("S_WAITCNT_lds_direct does not fit here");
   default:
@@ -180,11 +171,6 @@ void PrecedingWaits::add(MachineInstr &MI, const IsaVersion &IV) {
 
   if (Opcode == AMDGPU::S_WAITCNT_lds_direct) {
     SeenLDSDirectWait = true;
-    return;
-  }
-
-  if (Opcode == AMDGPU::WAIT_ASYNCMARK) {
-    AsyncMarkWaits.push_back(static_cast<unsigned>(MI.getOperand(0).getImm()));
     return;
   }
 
