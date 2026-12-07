@@ -137,6 +137,12 @@ unsigned getXcntBitWidth(unsigned VersionMajor, unsigned VersionMinor) {
 
 /// \returns Asynccnt bit width.
 unsigned getAsynccntBitWidth(unsigned VersionMajor, unsigned VersionMinor) {
+  return (VersionMajor == 12 && VersionMinor == 5) || VersionMajor >= 13 ? 6
+                                                                          : 0;
+}
+
+/// \returns Tensorcnt bit width.
+unsigned getTensorcntBitWidth(unsigned VersionMajor, unsigned VersionMinor) {
   return VersionMajor == 12 && VersionMinor == 5 ? 6 : 0;
 }
 
@@ -1697,6 +1703,10 @@ unsigned getXcntBitMask(const IsaVersion &Version) {
 
 unsigned getAsynccntBitMask(const IsaVersion &Version) {
   return (1 << getAsynccntBitWidth(Version.Major, Version.Minor)) - 1;
+}
+
+unsigned getTensorcntBitMask(const IsaVersion &Version) {
+  return (1 << getTensorcntBitWidth(Version.Major, Version.Minor)) - 1;
 }
 
 unsigned getStorecntBitMask(const IsaVersion &Version) {

@@ -216,7 +216,7 @@ EventTrackerCheckpoint EventTracker::record(InstCounterType T, MachineInstr &MI,
 
   if (!isCapped(CD)) {
     CD.Count += Increment;
-    if (CD.IC->hasLimit() && CD.IC->getLimit())
+    if (CD.IC->getLimit())
       CD.Count = std::min(CD.Count, CD.IC->getLimit());
   }
 
@@ -257,7 +257,7 @@ EventTracker::getWaitValue(EventTrackerCheckpoint CP) const {
 
 bool EventTracker::widenCount(InstCounterType T) {
   CounterData &CD = Counters[T];
-  if (!CD.isTracked() || !CD.IC->hasLimit() || !CD.IC->getLimit())
+  if (!CD.isTracked() || !CD.IC->getLimit())
     return false;
   LLVM_DEBUG(dbgs() << "[EventTracker] Widening " << CD.IC->getName() << "\n");
   CD.Count = CD.IC->getLimit();
@@ -624,7 +624,7 @@ LLVM_DUMP_METHOD void EventTracker::dump() const {
 bool EventTracker::isCapped(const CounterData &CD) const {
   assert(CD.isTracked());
   // A limit of 0 happens with an unknown CPU, handle that gracefully.
-  if (!CD.IC->hasLimit() || !CD.IC->getLimit())
+  if (!CD.IC->getLimit())
     return false;
   assert(CD.Count <= CD.IC->getLimit() && "Counter already overflowed!");
   return CD.Count >= CD.IC->getLimit();

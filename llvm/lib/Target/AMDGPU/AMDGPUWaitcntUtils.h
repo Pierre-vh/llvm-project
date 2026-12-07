@@ -69,6 +69,7 @@ struct HardwareLimits {
   unsigned KmcntMax;     // gfx12+ only.
   unsigned XcntMax;      // gfx1250.
   unsigned AsyncMax;     // gfx1250.
+  unsigned TensorcntMax; // gfx1250.
   unsigned VaVdstMax;    // gfx12+ expert mode only.
   unsigned VmVsrcMax;    // gfx12+ expert mode only.
 
@@ -229,9 +230,6 @@ std::optional<AMDGPU::InstCounterType> counterTypeForInstr(unsigned Opcode);
 /// TODO: Integrate this further into the compiler to eliminate redundancy.
 class AMDGPUInstCounter {
 public:
-  /// Value returned by getLimit() when the counter has no known limit.
-  static constexpr unsigned NoLimit = ~0u;
-
   AMDGPUInstCounter(unsigned Index, InstCounterType Type, unsigned Limit,
                     StringRef Name, HWEvents Events)
       : Index(Index), Type(Type), Limit(Limit), Name(Name), Events(Events) {}
@@ -244,13 +242,10 @@ public:
   /// TODO: InstCounterType should be removed entirely.
   InstCounterType getType() const { return Type; }
 
-  /// \return true if this counter has a known hardware limit.
-  bool hasLimit() const { return Limit != NoLimit; }
-
-  /// \return the hardware limit for this counter, or \c NoLimit if there is
-  /// none. This is the maximum number of events in flight: hardware stalls new
-  /// instruction issues for this counter while the limit is reached, to prevent
-  /// overflow.
+  /// \return the hardware limit for this counter, or 0 if it is unknown (e.g.
+  /// unknown CPU). This is the maximum number of events in flight: hardware
+  /// stalls new instruction issues for this counter while the limit is reached,
+  /// to prevent overflow.
   unsigned getLimit() const { return Limit; }
 
   /// \return the canonical name for this counter on the target.

@@ -961,7 +961,7 @@ Waitcnt AMDGPUNewInsertWaitcnts::removeNoOpWaits(const State &S,
     InstCounterType T = IC.getType();
     unsigned Val = W.get(T);
     // An indeterminate counter has events we don't track, so its count is
-    // not an upper bound (e.g. NoLimit counters can't be widened).
+    // not an upper bound (e.g. counters with an unknown limit can't be widened).
     if (Val != ~0u && Val >= S.ET.count(T) && !S.ET.isIndeterminate(T))
       W.set(T, ~0u);
   }
@@ -1304,7 +1304,7 @@ unsigned AMDGPUNewInsertWaitcnts::waitFor(const State &S, InstCounterType T,
   // If the counter has been maxed out, avoid overflow by waiting for
   // Limit - 1 instead.
   const AMDGPUInstCounter &IC = getCounter(T, InstCounters);
-  return IC.hasLimit() ? std::min(WaitValue, IC.getLimit() - 1) : WaitValue;
+  return std::min(WaitValue, IC.getLimit() - 1);
 }
 
 void AMDGPUNewInsertWaitcnts::walkBlock(

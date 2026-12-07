@@ -17,8 +17,6 @@ using namespace llvm::AMDGPU;
 
 namespace {
 
-constexpr unsigned NoLimit = AMDGPUInstCounter::NoLimit;
-
 constexpr HWEvents VMemReadEvents =
     HWEvents::VMEM_READ_ACCESS | HWEvents::VMEM_SAMPLER_READ_ACCESS |
     HWEvents::VMEM_BVH_READ_ACCESS | HWEvents::VMEM_INV_ACCESS;
@@ -102,7 +100,7 @@ TEST_F(InstCounterTest, GFX125) {
            HWEvents::SMEM_ACCESS | HWEvents::SQ_MESSAGE | HWEvents::SCC_WRITE},
           {4, X_CNT, 63, "X_CNT", HWEvents::VMEM_GROUP | HWEvents::SMEM_GROUP},
           {5, ASYNC_CNT, 63, "ASYNC_CNT", HWEvents::ASYNC_ACCESS},
-          {6, TENSOR_CNT, NoLimit, "TENSOR_CNT", HWEvents::TENSOR_ACCESS},
+          {6, TENSOR_CNT, 63, "TENSOR_CNT", HWEvents::TENSOR_ACCESS},
       });
 }
 

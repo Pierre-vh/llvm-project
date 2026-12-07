@@ -460,7 +460,7 @@ bool WaitcntRewriter::emitsAtLeast(MachineBasicBlock &MBB,
   return all_of(Counters, [&](const AMDGPUInstCounter &C) {
     const InstCounterType T = C.getType();
     // A wait at or above the limit never blocks: nothing has to be emitted.
-    if (C.hasLimit() && Want.get(T) >= C.getLimit())
+    if (Want.get(T) >= C.getLimit())
       return true;
     return Got.get(T) <= Want.get(T);
   });

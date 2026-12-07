@@ -721,7 +721,6 @@ body:             |
 
   EventTracker &ET = enterBlock(BB0);
   const AMDGPUInstCounter &LoadIC = getCounter(AMDGPU::LOAD_CNT, Counters);
-  ASSERT_TRUE(LoadIC.hasLimit());
   const unsigned Limit = LoadIC.getLimit();
   ASSERT_GT(Limit, 1u);
   const SingleHWEvent Ev = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
@@ -797,7 +796,6 @@ body:             |
 
   EventTracker &ET = enterBlock(BB0);
   const AMDGPUInstCounter &LoadIC = getCounter(AMDGPU::LOAD_CNT, Counters);
-  ASSERT_TRUE(LoadIC.hasLimit());
   const unsigned Limit = LoadIC.getLimit();
   ASSERT_GT(Limit, 4u);
   const SingleHWEvent Ev = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);

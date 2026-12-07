@@ -83,6 +83,7 @@ HardwareLimits::HardwareLimits(const IsaVersion &IV) {
   KmcntMax = getKmcntBitMask(IV);
   XcntMax = getXcntBitMask(IV);
   AsyncMax = getAsynccntBitMask(IV);
+  TensorcntMax = getTensorcntBitMask(IV);
   VaVdstMax = DepCtr::getVaVdstBitMask();
   VmVsrcMax = DepCtr::getVmVsrcBitMask();
 }
@@ -105,6 +106,10 @@ unsigned HardwareLimits::get(InstCounterType T) const {
     return KmcntMax;
   case AMDGPU::X_CNT:
     return XcntMax;
+  case AMDGPU::ASYNC_CNT:
+    return AsyncMax;
+  case AMDGPU::TENSOR_CNT:
+    return TensorcntMax;
   case AMDGPU::VA_VDST_RD:
   case AMDGPU::VA_VDST_WR:
     return VaVdstMax;
@@ -230,11 +235,10 @@ static bool hasCounter(const GCNSubtarget &ST, InstCounterType T) {
     return ST.hasWaitXcnt();
   case ASYNC_CNT:
     // TODO: GFX13 has async LDS DMA instructions that use ASYNC_CNT but lacks
-    // FeatureAsynccnt (and has a zero asynccnt bit width), so ASYNC_CNT is
-    // omitted there. Fix the target definition.
+    // FeatureAsynccnt. Fix the target definition.
     return ST.hasAsynccnt() || ST.hasGFX13Insts();
   case TENSOR_CNT:
-    return ST.hasGFX1250Insts();
+    return ST.hasTDMInsts();
   default:
     return true;
   }
@@ -308,39 +312,26 @@ static HWEvents getCounterEvents(const GCNSubtarget &ST, InstCounterType T) {
   llvm_unreachable("Unhandled InstCounterType");
 }
 
-static unsigned getCounterLimit(const HardwareLimits &Limits,
-                                InstCounterType T) {
-  switch (T) {
-  case ASYNC_CNT:
-    // TODO: HardwareLimits::get() should handle ASYNC_CNT so this special case
-    // can be removed. Note that SIInsertWaitcnts currently uses
-    // HardwareLimits::get(), which returns 0 for ASYNC_CNT, so it effectively
-    // treats ASYNC_CNT as unlimited (getLimit() - 1 wraps around).
-    return Limits.AsyncMax;
-  case TENSOR_CNT:
-    // TODO: HardwareLimits has no limit for TENSOR_CNT; report it as unlimited
-    // until the actual hardware limit is known and added there.
-    return AMDGPUInstCounter::NoLimit;
-  default:
-    return Limits.get(T);
-  }
-}
-
 SmallVector<AMDGPUInstCounter, NUM_INST_CNTS>
 getCounters(const GCNSubtarget &ST, bool IsExpertMode) {
   InstCounterType MaxCounter = NUM_NORMAL_INST_CNTS;
   if (ST.hasExtendedWaitCounts())
     MaxCounter = IsExpertMode ? NUM_EXPERT_INST_CNTS : NUM_EXTENDED_INST_CNTS;
 
-  HardwareLimits Limits(getIsaVersion(ST.getCPU()));
+  const IsaVersion IV = getIsaVersion(ST.getCPU());
+  HardwareLimits Limits(IV);
   SmallVector<AMDGPUInstCounter, NUM_INST_CNTS> Counters;
   for (InstCounterType T : inst_counter_types(MaxCounter)) {
     if (!hasCounter(ST, T))
       continue;
+    const unsigned Limit = Limits.get(T);
+    // FIXME: Could we handle the unknown CPU more elegantly? Checking Major ==
+    // 0 feels hacky. getIsaVersion returns 0.0.0 for an unknown CPU.
+    assert((Limit || IV.Major == 0) && "Counter has no limit on a known CPU");
     // The index is the position in the result, not the InstCounterType, as
     // counters missing on this subtarget are skipped.
-    Counters.emplace_back(Counters.size(), T, getCounterLimit(Limits, T),
-                          getCounterName(ST, T), getCounterEvents(ST, T));
+    Counters.emplace_back(Counters.size(), T, Limit, getCounterName(ST, T),
+                          getCounterEvents(ST, T));
   }
   return Counters;
 }
@@ -359,7 +350,7 @@ const AMDGPUInstCounter &getCounter(InstCounterType T,
   return *It;
 }
 
-const AMDGPUInstCounter*
+const AMDGPUInstCounter *
 getCounterForEvent(HWEvents Event, ArrayRef<AMDGPUInstCounter> Counters) {
   for (const AMDGPUInstCounter &C : Counters)
     if (C.getEvents().contains(Event))

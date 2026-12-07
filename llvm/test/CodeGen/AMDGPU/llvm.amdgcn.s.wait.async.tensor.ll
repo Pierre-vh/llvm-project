@@ -22,6 +22,7 @@ define amdgpu_ps void @test_asynccnt() {
   ret void
 }
 
+; GFX13's s_wait_tensorcnt is a no-op, and is not emitted.
 define amdgpu_ps void @test_tensorcnt() {
 ; GFX12-LABEL: test_tensorcnt:
 ; GFX12:       ; %bb.0:
@@ -34,7 +35,6 @@ define amdgpu_ps void @test_tensorcnt() {
 ;
 ; GFX13-LABEL: test_tensorcnt:
 ; GFX13:       ; %bb.0:
-; GFX13-NEXT:    s_wait_tensorcnt 0x0
 ; GFX13-NEXT:    s_endpgm
   call void @llvm.amdgcn.s.wait.tensorcnt(i16 0)
   ret void
