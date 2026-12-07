@@ -935,60 +935,125 @@ body:             |
   EXPECT_TRUE(TrackerRecordsChecker(ET, AMDGPU::STORE_CNT).unused());
 }
 
-/// Check that widenCount raises the count to the cap without touching the
-/// timeline, that later events don't push the count further, and that it does
-/// nothing on a counter the target lacks.
-TEST_F(AMDGPUGFX12EventTrackingTest, WidenCount) {
-  StringRef MIR = R"(
-name:            WidenCount
+constexpr const char *TwoLoadsMIR = R"(
+name:            TwoLoads
 body:             |
   bb.0:
-    liveins: $vgpr4_vgpr5
+    liveins: $vgpr4_vgpr5, $vgpr6_vgpr7
 
     $vgpr4 = GLOBAL_LOAD_DWORD $vgpr4_vgpr5, 0, 0, implicit $exec
+    $vgpr6 = GLOBAL_LOAD_DWORD $vgpr6_vgpr7, 0, 0, implicit $exec
     S_ENDPGM 0
 ...
 )";
-  ASSERT_TRUE(parseMIR(MIR));
-  MachineFunction &MF = getMF("WidenCount");
+
+/// tryWidening caps a counter whose timeline is unchanged since the old state
+/// but whose count grew. Records are untouched, so checkpoints stay valid, and
+/// later events don't push the count further.
+TEST_F(AMDGPUGFX12EventTrackingTest, TryWideningCapsGrownCount) {
+  ASSERT_TRUE(parseMIR(TwoLoadsMIR));
+  MachineFunction &MF = getMF("TwoLoads");
   MachineBasicBlock &BB0 = *MF.getBlockNumbered(0);
-  MachineInstr &Load = BB0.front();
-
-  EventTracker &ET = enterBlock(BB0);
-  const unsigned Cap = getCounter(AMDGPU::LOAD_CNT, Counters).getLimit();
+  MachineInstr &L1 = BB0.front();
+  MachineInstr &L2 = *std::next(BB0.begin());
   const SingleHWEvent Ev = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
-  ET.record(LOAD_CNT, Load, /*IsPersistent=*/false, Ev);
-  ET.record(LOAD_CNT, Load, /*IsPersistent=*/false, Ev);
-  ASSERT_EQ(ET.count(AMDGPU::LOAD_CNT), 2u);
+  // Fixture-owned, which also initializes Counters.
+  EventTracker &New = enterBlock(BB0);
+  const unsigned Cap = getCounter(AMDGPU::LOAD_CNT, Counters).getLimit();
 
-  EXPECT_TRUE(ET.widenCount(AMDGPU::LOAD_CNT));
-  EXPECT_TRUE(ET.isCapped(AMDGPU::LOAD_CNT));
+  // Old: L1, L2, then wait until only L2 may be in flight. Count is 1.
+  EventTracker Old(BB0, Counters);
+  Old.enterBlock({});
+  Old.record(LOAD_CNT, L1, /*IsPersistent=*/false, Ev);
+  Old.record(LOAD_CNT, L2, /*IsPersistent=*/false, Ev);
+  Old.drain(AMDGPU::LOAD_CNT, 1);
+  ASSERT_EQ(Old.count(AMDGPU::LOAD_CNT), 1u);
+
+  // New: same timeline, but L1 is removed without lowering the count. Count is
+  // 2.
+  New.record(LOAD_CNT, L1, /*IsPersistent=*/false, Ev);
+  EventTrackerCheckpoint CP =
+      New.record(LOAD_CNT, L2, /*IsPersistent=*/false, Ev);
+  New.drainIf(AMDGPU::LOAD_CNT, [&](const EventTrackerRecord &R) {
+    return R.getMI() == &L1;
+  });
+  ASSERT_EQ(New.count(AMDGPU::LOAD_CNT), 2u);
+  const std::optional<unsigned> WaitBefore = New.getWaitValue(CP);
+  ASSERT_EQ(WaitBefore, 0u);
+
+  EXPECT_EQ(New.tryWidening(Old), 1u);
+  EXPECT_TRUE(New.isCapped(AMDGPU::LOAD_CNT));
+  EXPECT_FALSE(Old.isCapped(AMDGPU::LOAD_CNT));
   {
-    auto LoadCnt = TrackerRecordsChecker(ET, AMDGPU::LOAD_CNT);
+    auto LoadCnt = TrackerRecordsChecker(New, AMDGPU::LOAD_CNT);
     EXPECT_EQ(LoadCnt.getCount(), Cap);
-    EXPECT_TRUE(LoadCnt.hasRecords({
-        {AMDGPU::GLOBAL_LOAD_DWORD, 1},
-        {AMDGPU::GLOBAL_LOAD_DWORD, 0},
-    }));
+    EXPECT_TRUE(LoadCnt.hasRecords({{AMDGPU::GLOBAL_LOAD_DWORD, 0}}));
+  }
+  EXPECT_EQ(New.getWaitValue(CP), WaitBefore);
+
+  // Widening again against the same old state still widens (count still grew)
+  // and is idempotent.
+  EXPECT_EQ(New.tryWidening(Old), 1u);
+  EXPECT_EQ(New.count(AMDGPU::LOAD_CNT), Cap);
+
+  // Recording keeps the count at the cap; a drain still lowers it.
+  New.record(LOAD_CNT, L1, /*IsPersistent=*/false, Ev);
+  EXPECT_EQ(New.count(AMDGPU::LOAD_CNT), Cap);
+  New.drain(AMDGPU::LOAD_CNT, 1);
+  EXPECT_EQ(New.count(AMDGPU::LOAD_CNT), 1u);
+  EXPECT_FALSE(New.isCapped(AMDGPU::LOAD_CNT));
+#if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
+  Old.verify();
+  New.verify();
+#endif
+}
+
+/// tryWidening leaves a counter alone if its timeline changed, or if its count
+/// did not grow.
+TEST_F(AMDGPUGFX12EventTrackingTest, TryWideningNoChange) {
+  ASSERT_TRUE(parseMIR(TwoLoadsMIR));
+  MachineFunction &MF = getMF("TwoLoads");
+  MachineBasicBlock &BB0 = *MF.getBlockNumbered(0);
+  MachineInstr &L1 = BB0.front();
+  MachineInstr &L2 = *std::next(BB0.begin());
+  const SingleHWEvent Ev = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
+
+  // Fixture-owned, which also initializes Counters.
+  EventTracker &Old = enterBlock(BB0);
+  Old.record(LOAD_CNT, L1, /*IsPersistent=*/false, Ev);
+
+  // Same state: nothing grew.
+  {
+    EventTracker New = Old;
+    EXPECT_EQ(New.tryWidening(Old), 0u);
+    EXPECT_TRUE(New.isEquivalentTo(Old));
   }
 
-  // Widening twice is a no-op; recording keeps the count at the cap.
-  EXPECT_TRUE(ET.widenCount(AMDGPU::LOAD_CNT));
-  ET.record(LOAD_CNT, Load, /*IsPersistent=*/false, Ev);
+  // Count grew, but the timeline changed too.
   {
-    auto LoadCnt = TrackerRecordsChecker(ET, AMDGPU::LOAD_CNT);
-    EXPECT_EQ(LoadCnt.getCount(), Cap);
-    EXPECT_EQ(LoadCnt.size(), 3u);
+    EventTracker New = Old;
+    New.record(LOAD_CNT, L2, /*IsPersistent=*/false, Ev);
+    ASSERT_GT(New.count(AMDGPU::LOAD_CNT), Old.count(AMDGPU::LOAD_CNT));
+    EXPECT_EQ(New.tryWidening(Old), 0u);
+    EXPECT_EQ(New.count(AMDGPU::LOAD_CNT), 2u);
+    EXPECT_FALSE(New.isCapped(AMDGPU::LOAD_CNT));
   }
 
-  // A drain still lowers a widened count.
-  ET.drain(AMDGPU::LOAD_CNT, 1);
-  EXPECT_EQ(ET.count(AMDGPU::LOAD_CNT), 1u);
-  EXPECT_FALSE(ET.isCapped(AMDGPU::LOAD_CNT));
-
-  // TENSOR_CNT does not exist on gfx12.00: nothing to widen.
-  EXPECT_FALSE(ET.widenCount(AMDGPU::TENSOR_CNT));
-  EXPECT_EQ(ET.count(AMDGPU::TENSOR_CNT), 0u);
+  // Count shrank with the timeline unchanged.
+  {
+    EventTracker Old2(BB0, Counters);
+    Old2.enterBlock({});
+    Old2.record(LOAD_CNT, L1, /*IsPersistent=*/false, Ev);
+    Old2.record(LOAD_CNT, L2, /*IsPersistent=*/false, Ev);
+    Old2.drainIf(AMDGPU::LOAD_CNT, [&](const EventTrackerRecord &R) {
+      return R.getMI() == &L1;
+    });
+    EventTracker New = Old2;
+    New.drain(AMDGPU::LOAD_CNT, 1);
+    ASSERT_LT(New.count(AMDGPU::LOAD_CNT), Old2.count(AMDGPU::LOAD_CNT));
+    EXPECT_EQ(New.tryWidening(Old2), 0u);
+    EXPECT_EQ(New.count(AMDGPU::LOAD_CNT), 1u);
+  }
 }
 
 /// Equality compares derived wait values, not the internal clock/stamps: two
@@ -1026,12 +1091,10 @@ body:             |
 
   EXPECT_TRUE(TrackerRecordsChecker(A, AMDGPU::LOAD_CNT)
                   .hasRecords({{AMDGPU::GLOBAL_LOAD_DWORD, 0}}));
-  EXPECT_TRUE(A.isTimelineIdentical(AMDGPU::LOAD_CNT, B));
   EXPECT_TRUE(A.isEquivalentTo(B));
 
   // Aging A's L2 record makes the trackers differ again.
   A.record(LOAD_CNT, L1, /*IsPersistent=*/false, Ev);
-  EXPECT_FALSE(A.isTimelineIdentical(AMDGPU::LOAD_CNT, B));
   EXPECT_FALSE(A.isEquivalentTo(B));
 #if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
   A.verify();
@@ -1152,7 +1215,16 @@ TEST_F(AMDGPUGFX12EventTrackingTest, IndeterminatePropagatesThroughJoin) {
   A.enterBlock({});
   B.enterBlock({});
   A.markIndeterminate(AMDGPU::STORE_CNT);
-  B.widenCount(AMDGPU::STORE_CNT);
+  // Cap B through widening: grow its count while keeping its (empty) timeline
+  // identical to the fresh state.
+  {
+    const EventTracker BOld = B;
+    B.record(STORE_CNT, BB0.front(), /*IsPersistent=*/false,
+             SingleHWEvent::encode(HWEvents::VMEM_WRITE_ACCESS));
+    B.drainIf(AMDGPU::STORE_CNT,
+              [](const EventTrackerRecord &) { return true; });
+    ASSERT_EQ(B.tryWidening(BOld), 1u);
+  }
   ASSERT_EQ(A.count(AMDGPU::STORE_CNT), B.count(AMDGPU::STORE_CNT));
   EXPECT_FALSE(A.isEquivalentTo(B));
 }
@@ -1526,7 +1598,6 @@ TEST_F(AMDGPUGFX12EventTrackingTest, DrainIfNoMatch) {
 #endif
   EXPECT_TRUE(ET.isEquivalentTo(Before));
   for (const AMDGPUInstCounter &IC : Counters) {
-    EXPECT_TRUE(ET.isTimelineIdentical(IC.getType(), Before));
     EXPECT_EQ(ET.getPendingEvents(IC.getType()),
               Before.getPendingEvents(IC.getType()));
   }

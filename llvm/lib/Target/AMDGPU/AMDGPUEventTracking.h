@@ -310,8 +310,9 @@ public:
   /// \pre This tracker is not in a block (asserted).
   EventTrackerRebaser enterBlock(ArrayRef<const EventTracker *> Preds);
 
-  /// Ends the visit of the block, which may result in compressing the internal state of the tracker to a more efficient state.
-  /// Only the following records are guaranteed to be preserved after:
+  /// Ends the visit of the block, which may result in compressing the internal
+  /// state of the tracker to a more efficient state. Only the following records
+  /// are guaranteed to be preserved after:
   ///   - The most recent record of a given Kind or (RU, Kind) pair.
   ///   - Persistent records
   /// \pre This tracker is in a block (asserted).
@@ -347,13 +348,17 @@ public:
   /// \p CP must be valid for this tracker (see \ref EventTrackerCheckpoint).
   std::optional<unsigned> getWaitValue(EventTrackerCheckpoint CP) const;
 
-  /// Set the \ref count of \p T to its limit ( \ref isCapped returns true).
-  /// The timeline is unaffected. If the counter isn't tracked or has no limit,
-  /// does nothing.
-  /// This is the only mutation allowed outside of a block, e.g. to widen
-  /// once the out-state of a block can be compared to the previous one.
-  /// \returns true if the count was widened, false otherwise.
-  bool widenCount(InstCounterType T);
+  /// Widens this tracker using \p Old, the previous out-state of the same MBB
+  /// (asserted). This is used to help reach a fixpoint sooner without
+  /// compromising on precision in any noticeable way.
+  ///
+  /// Currently, only counter values can be widened: records are not touched at
+  /// all, so every \ref EventTrackerCheckpoint taken on this tracker remains
+  /// valid.
+  ///
+  /// This is the only mutation allowed outside of a block.
+  /// \returns the number of counters widened.
+  unsigned tryWidening(const EventTracker &Old);
 
   /// \returns true if the \ref count of \p T is at its max (the limit of the
   /// counter), and new events do not increment the counter value anymore.
@@ -382,8 +387,8 @@ public:
 
   /// Mark \p T as being indeterminate, which means that we only track a subset
   /// of events.
-  /// Implies \ref widenCount, only cleared by a \ref drain 0, and persists
-  /// across joins.
+  /// Sets the \ref count of \p T to its limit, only cleared by a \ref drain 0,
+  /// and persists across joins.
   /// \pre This tracker is in a block (asserted).
   /// FIXME: I feel like this is a bit of a breach of the separation of
   /// concerns. We don't store OoO bit here but we store indeterminate because
@@ -436,10 +441,6 @@ public:
   getWaitValueForYoungest(InstCounterType T,
                           ArrayRef<MCRegUnit> RegUnits) const;
 
-  /// \returns true if the timeline of \p T is identical (same records, same
-  /// order) in this tracker and in \p Other.
-  bool isTimelineIdentical(InstCounterType T, const EventTracker &Other) const;
-
   /// \returns true if \p Other tracks the same state: for every counter, the
   /// same count and the same timeline (records compared by MI, kind and wait
   /// value).
@@ -462,6 +463,10 @@ public:
 
 private:
   bool isCapped(const CounterData &CD) const;
+
+  /// Sets the \ref count of \p CD to its limit, leaving the timeline untouched.
+  /// \returns false if \p CD isn't tracked or has no limit.
+  bool widenCount(CounterData &CD);
 
   /// Removes the records that are not persistent and fully shadowed by
   /// younger records (see \ref exitBlock).
@@ -489,6 +494,13 @@ private:
   /// True between \ref enterBlock and \ref exitBlock.
   bool InBlock = false;
 };
+
+/// TODO: Document the concept of "frames" more clearly:
+///   - Checkpoints are relative to a frame
+///   - A frame is a specific MBB at a given point in time. re-entering the MBB
+///   is a new frame, a different MBB is another frame, etc.
+///   - Tracker is responsible for providing means to transport such checkpoints
+///   to a new frame.
 
 /// An opaque point on the timeline of one counter: the instant at which an
 /// event was recorded (see \ref EventTracker::record). It dies once a

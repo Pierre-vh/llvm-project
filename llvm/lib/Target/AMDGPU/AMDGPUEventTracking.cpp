@@ -277,14 +277,45 @@ EventTracker::getWaitValue(EventTrackerCheckpoint CP) const {
   return CD.waitOf(CP.Stamp);
 }
 
-bool EventTracker::widenCount(InstCounterType T) {
-  CounterData &CD = Counters[T];
+bool EventTracker::widenCount(CounterData &CD) {
   if (!CD.isTracked() || !CD.IC->getLimit())
     return false;
   LLVM_DEBUG(dbgs() << "[EventTracker] Widening " << CD.IC->getName() << "\n");
   CD.Count = CD.IC->getLimit();
-  assert(isCapped(T));
+  assert(isCapped(CD));
   return true;
+}
+
+unsigned EventTracker::tryWidening(const EventTracker &Old) {
+  assert(MBB == Old.MBB && "widening against the state of another MBB");
+  assert(Counters.size() == Old.Counters.size());
+
+  // NOTE: Only counts are widened. We COULD also widen the records (e.g. age
+  // records whose wait values keep growing across visits straight to the cap,
+  // detect patterns that repeat every iteration, etc.), but that's hard to do
+  // efficiently, and stamps would then shift and every outstanding
+  // EventTrackerCheckpoint taken on this tracker would silently become stale.
+  // Doing so requires a mechanism to rebase all checkpoints, and likely a frame
+  // ID stored in each checkpoint so that misuse of a stale one can be detected
+  // (asserted) instead of producing subtly wrong wait values. It's a bigger
+  // piece of work that can be done, but needs justification.
+  unsigned NumWidened = 0;
+  for (const auto &[CD, OldCD] : zip_equal(Counters, Old.Counters)) {
+    assert(CD.IC == OldCD.IC && "widening trackers with different counters");
+    if (!CD.isTracked())
+      continue;
+    // Only the count grew: widen it to the cap.
+    if (OldCD.Count < CD.Count && timelinesEqual(CD, OldCD)) {
+      if (widenCount(CD))
+        ++NumWidened;
+    }
+  }
+
+#ifdef EXPENSIVE_CHECKS
+  verify();
+#endif
+
+  return NumWidened;
 }
 
 void EventTracker::drain(InstCounterType T, unsigned N) {
@@ -314,10 +345,11 @@ void EventTracker::drain(InstCounterType T, unsigned N) {
 
     // The timeline is sorted by descending wait value, so the records to
     // remove form a prefix.
-    // NOTE: we could eventually do a "lazy deletion" and remove later, because we can mark
-    //       records as dead just by increasing the watermark. It makes things a bit more
-    //       complicated (have to handle potentially dead records) but may be worth considering
-    //       later.
+    // NOTE: we could eventually do a "lazy deletion" and remove later, because
+    // we can mark
+    //       records as dead just by increasing the watermark. It makes things a
+    //       bit more complicated (have to handle potentially dead records) but
+    //       may be worth considering later.
     auto *RmEnd = find_if(
         CD.Timeline, [&](const RecordImpl &R) { return CD.waitOf(R) < N; });
     LLVM_DEBUG(
@@ -429,19 +461,11 @@ void EventTracker::markIndeterminate(InstCounterType T) {
   LLVM_DEBUG(dbgs() << "[EventTracker] Marking as indeterminate: "
                     << CD.IC->getName() << "\n");
   CD.IsIndeterminate = true;
-  widenCount(T);
+  widenCount(CD);
 }
 
 bool EventTracker::isIndeterminate(InstCounterType T) const {
   return Counters[T].IsIndeterminate;
-}
-
-bool EventTracker::isTimelineIdentical(InstCounterType T,
-                                       const EventTracker &Other) const {
-  assert(Counters.size() == Other.Counters.size());
-  assert(Counters[T].isTracked());
-  assert(Counters[T].IC == Other.Counters[T].IC);
-  return timelinesEqual(Counters[T], Other.Counters[T]);
 }
 
 bool EventTracker::isEquivalentTo(const EventTracker &Other) const {

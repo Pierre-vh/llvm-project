@@ -407,18 +407,8 @@ void AMDGPUNewInsertWaitcnts::solve(Solution &Sol) {
 
     walkBlock(*MBB, New, Preds, ForceDrain, BS);
 
-    if (IsRetreating) {
-      for (const AMDGPUInstCounter &IC : InstCounters) {
-        InstCounterType T = IC.getType();
-        // If the timeline is unchanged and only the counter grew, widen the
-        // count to the cap.
-        if (Old.ET.isTimelineIdentical(T, New.ET) &&
-            (Old.ET.count(T) < New.ET.count(T))) {
-          if (New.ET.widenCount(IC.getType()))
-            ++NumCounterWidened;
-        }
-      }
-    }
+    if (IsRetreating)
+      NumCounterWidened += New.ET.tryWidening(Old.ET);
 
     if (++Visits > TotalVisitBudget && !WillForceDrain) {
       // We exhausted our budget on this function, do the conservatively correct
