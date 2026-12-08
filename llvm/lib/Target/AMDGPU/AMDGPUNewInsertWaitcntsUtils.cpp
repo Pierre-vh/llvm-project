@@ -378,20 +378,49 @@ void getCallAddrRegUnits(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
   sortUniqueRegUnits(RegUnits);
 }
 
-ArrayRef<MCRegUnit> TrackedRegUnitsCache::getRegUnits(const MachineInstr &MI,
-                                                      InstCounterType T) {
-  auto [It, Inserted] = Cache.try_emplace({&MI, T});
-  if (!Inserted)
-    return It->second;
+bool WaitcntEventTrackerContext::recordNeedsIdentity(
+    const MachineInstr &MI) const {
+  // FIXME:
+  // On targets where !hasFlatLgkmVMemCountInOrder, we must keep the
+  // FLAT instructions that can access both LDS and GLOBAL because
+  // they can force us to emit a vmcnt(0) wait.
+  // This is not ideal, all we really need to know is whether one
+  // is pending or not - we don't need full identity.
+  // Can we update the HWEvents set to remove this need ? Same for
+  // PointSampleAccel. Another option is to make the tracker a bit more generic;
+  // allow us to set additional, opaque flags on top of the HWEvent kind? Then
+  // we can mark instructions with interesting properties and leverage that
+  // instead.
+  return TII.isNonAsyncLdsDmaWrite(MI) || TII.isSMRD(MI) ||
+         (!ST.hasFlatLgkmVMemCountInOrder() &&
+          TII.mayAccessVMEMAndLDSThroughFlat(MI, IsTgSplit)) ||
+         mayUsePointSampleAccel(ST, MI) ||
+         SIInstrInfo::isSBarrierSCCWrite(MI.getOpcode());
+}
 
+EventTrackerContext::RecordData
+WaitcntEventTrackerContext::compute(MachineInstr *MI,
+                                    const AMDGPUInstCounter &IC) {
+  const HWEvents Events =
+      getEventsFor(*MI, ST, IsExpertMode, IsTgSplit) & IC.getEvents();
+  // The EventTracker merges records by MachineInstr only, so MI can have at
+  // most one event per counter.
+  assert(Events.size() == 1 && "MI must have exactly one event on IC");
+
+  const InstCounterType T = IC.getType();
   SmallVector<MCRegUnit, 16> RegUnits;
-  getTrackedRegUnits(TII, TRI, MRI, MI, T, RegUnits);
-  if (!RegUnits.empty()) {
-    MCRegUnit *Storage = Alloc.Allocate<MCRegUnit>(RegUnits.size());
-    copy(RegUnits, Storage);
-    It->second = ArrayRef(Storage, RegUnits.size());
-  }
-  return It->second;
+  getTrackedRegUnits(TII, TRI, MRI, *MI, T, RegUnits);
+
+  // V_WMMA_SCALE instructions use the VOP3PX2 encoding, which the hardware
+  // treats as two VOP3P instructions: VA_VDST is incremented twice.
+  uint8_t Increment = 1;
+  if ((T == VA_VDST_RD || T == VA_VDST_WR) &&
+      AMDGPU::getHasMatrixScale(MI->getOpcode()) &&
+      ST.hasVOP3PX2IncrementsVaVdstTwice())
+    Increment = 2;
+
+  return RecordData(*this, MI, SingleHWEvent::encode(Events),
+                    recordNeedsIdentity(*MI), RegUnits, Increment);
 }
 
 bool regUnitsOverlap(ArrayRef<MCRegUnit> A, ArrayRef<MCRegUnit> B) {

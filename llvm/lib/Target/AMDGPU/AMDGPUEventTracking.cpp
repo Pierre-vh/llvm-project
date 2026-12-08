@@ -19,6 +19,7 @@
 #include "llvm/Support/ErrorHandling.h"
 #include <algorithm>
 #include <limits>
+#include <type_traits>
 
 #define DEBUG_TYPE "amdgpu-event-tracking"
 
@@ -37,58 +38,33 @@ namespace AMDGPU {
 
 namespace {
 /// Orders records of the same timeline by descending wait value (i.e.
-/// ascending stamp). Ties are broken by kind, then by parent MBB number, so
-/// that the order is deterministic.
-static bool compareRecords(const RecordImpl &A, const RecordImpl &B) {
+/// ascending stamp). Ties are broken by \ref EventTrackerContext::RecordData
+/// creation order, so that the order is deterministic.
+///
+/// This is a strict total order on the records of a timeline: records with the
+/// same stamp can only come from a join, which keeps a single record per
+/// RecordData.
+static bool compareRecords(const TimelineEntry &A, const TimelineEntry &B) {
   if (A.Stamp != B.Stamp)
     return A.Stamp < B.Stamp;
-
-  // Same wait value but different kind.
-  unsigned AKindV = A.Kind.rawValue();
-  unsigned BKindV = B.Kind.rawValue();
-  if (AKindV != BKindV)
-    return AKindV > BKindV;
-
-  const MachineInstr *AMI = A.MI;
-  const MachineInstr *BMI = B.MI;
-  if (AMI == BMI)
-    return false;
-
-  // Same wait value/kind but MIs are in different MBBs: the one in the MBB with
-  // the lower number comes first.
-  const MachineBasicBlock *Bbb = BMI->getParent();
-  const MachineBasicBlock *Abb = AMI->getParent();
-  if (Abb != Bbb)
-    return Abb->getNumber() < Bbb->getNumber();
-
-  llvm_unreachable("We cannot have two distinct instructions from the same "
-                   "MBB, with the same wait value and the same event kind!");
+  return A.Data->Ord < B.Data->Ord;
 }
 
 static HWEvents calcPendingEvents(const CounterData &CD) {
   HWEvents Res;
-  for (const RecordImpl &R : CD.Timeline)
-    Res |= R.Kind;
+  for (const TimelineEntry &R : CD.Timeline)
+    Res |= R.Data->Kind;
   return Res;
-}
-
-/// \returns true if \p CD has several records of the same MachineInstr.
-static bool hasDuplicateMIs(const CounterData &CD) {
-  SmallPtrSet<const MachineInstr *, 16> Seen;
-  return any_of(CD.Timeline,
-                [&](const RecordImpl &R) { return !Seen.insert(R.MI).second; });
 }
 
 /// \returns true if \p A and \p B have the same records (MI, kind and wait
 /// value) in the same order. The clocks of the two timelines may differ and
-/// that is fine as the clock is just an implementation detail. Register units
-/// are not compared: all records of a MachineInstr in a counter have the same
-/// register units.
+/// that is fine as the clock is just an implementation detail. Records are
+/// compared by RecordData, which is unique per (MI, counter).
 static bool timelinesEqual(const CounterData &A, const CounterData &B) {
   return equal(A.Timeline, B.Timeline,
-               [&](const RecordImpl &RA, const RecordImpl &RB) {
-                 return RA.MI == RB.MI && RA.Kind == RB.Kind &&
-                        A.waitOf(RA) == B.waitOf(RB);
+               [&](const TimelineEntry &RA, const TimelineEntry &RB) {
+                 return RA.Data == RB.Data && A.waitOf(RA) == B.waitOf(RB);
                });
 }
 
@@ -98,7 +74,7 @@ static void printCounterData(raw_ostream &OS, const CounterData &CD,
   OS.indent(Indent) << CD.IC->getName() << " (Count=" << CD.Count
                     << ", Timeline=" << CD.Timeline.size()
                     << ", Indeterminate=" << CD.IsIndeterminate << ")\n";
-  for (const RecordImpl &CR : CD.Timeline) {
+  for (const TimelineEntry &CR : CD.Timeline) {
     OS.indent(Indent + 2);
     EventTrackerRecord(CR, CD).print(OS);
   }
@@ -122,8 +98,8 @@ et_detail::CounterData::computeYoungestByRegUnit(const TimelineTy &Timeline) {
   // The timeline is sorted by ascending stamp: walk it from the youngest
   // record so the first stamp seen for a register unit is its youngest.
   RegUnitCacheTy Res;
-  for (const RecordImpl &R : reverse(Timeline)) {
-    for (MCRegUnit RU : R.RegUnits)
+  for (const TimelineEntry &R : reverse(Timeline)) {
+    for (MCRegUnit RU : R.Data->RUs)
       Res.try_emplace(RU, R.Stamp);
   }
   return Res;
@@ -148,9 +124,9 @@ void et_detail::CounterData::eraseOldest(unsigned NumRecords) {
   const uint32_t FirstKeptStamp = Timeline[NumRecords].Stamp;
   assert(Timeline[NumRecords - 1].Stamp < FirstKeptStamp &&
          "removed and kept records must have distinct stamps");
-  for (const RecordImpl &R :
+  for (const TimelineEntry &R :
        make_range(Timeline.begin(), Timeline.begin() + NumRecords)) {
-    for (MCRegUnit RU : R.RegUnits) {
+    for (MCRegUnit RU : R.Data->RUs) {
       auto It = YoungestByRegUnit.find(RU);
       if (It != YoungestByRegUnit.end() && It->second < FirstKeptStamp)
         YoungestByRegUnit.erase(It);
@@ -159,6 +135,48 @@ void et_detail::CounterData::eraseOldest(unsigned NumRecords) {
 
   Timeline.erase(Timeline.begin(), Timeline.begin() + NumRecords);
   PendingEventsCache = calcPendingEvents(*this);
+}
+
+EventTrackerContext::RecordData::RecordData(
+    EventTrackerContext &Ctx, MachineInstr *MI, SingleHWEvent Kind,
+    bool IsPersistent, ArrayRef<MCRegUnit> InRUs, uint8_t Increment)
+    : MI(MI), Kind(Kind), IsPersistent(IsPersistent), Increment(Increment) {
+  assert(Increment > 0 && "an event must increment the counter");
+
+  // Copy InRUs into the allocator.
+  if (InRUs.empty())
+    return;
+
+  assert(adjacent_find(InRUs, std::greater_equal<MCRegUnit>()) == InRUs.end() &&
+         "register units are not sorted and unique");
+
+  MCRegUnit *Storage = Ctx.Alloc.Allocate<MCRegUnit>(InRUs.size());
+  copy(InRUs, Storage);
+  RUs = ArrayRef(Storage, InRUs.size());
+}
+
+EventTrackerContext::~EventTrackerContext() = default;
+
+const EventTrackerContext::RecordData *
+EventTrackerContext::getOrCreate(MachineInstr *MI,
+                                 const AMDGPUInstCounter &IC) {
+  const KeyT Key = {MI, IC.getType()};
+  if (const RecordData *RD = Records.lookup(Key))
+    return RD;
+
+  static_assert(std::is_trivially_destructible_v<RecordData>,
+                "RecordData is not trivially destructible and thus not safe to "
+                "allocate in the arena!");
+  // compute() may use the map (e.g. through a nested getOrCreate), so do not
+  // hold a reference into it across the call.
+  RecordData *RD =
+      new (Alloc.Allocate<RecordData>()) RecordData(compute(MI, IC));
+  assert(RD->MI == MI && "computed the RecordData of another MachineInstr");
+  assert(IC.getEvents().contains(RD->Kind) && "event is not on this counter");
+  RD->Ord = NextOrd++;
+  [[maybe_unused]] bool Inserted = Records.try_emplace(Key, RD).second;
+  assert(Inserted && "RecordData computed twice");
+  return RD;
 }
 
 void EventTrackerRecord::print(raw_ostream &OS, bool PrintMI,
@@ -182,9 +200,10 @@ LLVM_DUMP_METHOD void EventTrackerRecord::dump() const {
 }
 #endif
 
-EventTracker::EventTracker(const MachineBasicBlock &MBB,
+EventTracker::EventTracker(EventTrackerContext &Ctx,
+                           const MachineBasicBlock &MBB,
                            ArrayRef<AMDGPUInstCounter> CounterInfos)
-    : MBB(&MBB) {
+    : Ctx(&Ctx), MBB(&MBB) {
   /// TODO: Should be more compact; use the size of CounterInfos instead.
   /// All addressing of the Counters array needs to change.
   Counters.resize(NUM_INST_CNTS);
@@ -204,6 +223,8 @@ EventTracker::enterBlock(ArrayRef<const EventTracker *> Preds) {
   // don't depend on it.
   assert(none_of(Preds, [](const EventTracker *P) { return P->InBlock; }) &&
          "joining from a tracker that is still in its block");
+  assert(all_of(Preds, [&](const EventTracker *P) { return P->Ctx == Ctx; }) &&
+         "joining from a tracker with another context");
   // Capture the frames of the predecessors before the merge overwrites them:
   // this tracker may be one of them.
   EventTrackerRebaser RB(Preds);
@@ -217,21 +238,20 @@ void EventTracker::exitBlock() {
   assert(InBlock && "exiting a block that was not entered");
   LLVM_DEBUG(dbgs() << "[EventTracker] Exiting "; MBB->printAsOperand(dbgs());
              dbgs() << '\n');
-  compact();
+  // Not in the block anymore before compacting, so that the verifier checks
+  // the invariants of compacted timelines.
   InBlock = false;
+  compact();
 }
 
-EventTrackerCheckpoint EventTracker::record(InstCounterType T, MachineInstr &MI,
-                                            bool IsPersistent,
-                                            SingleHWEvent Kind,
-                                            ArrayRef<MCRegUnit> RegUnits,
-                                            unsigned Increment) {
+EventTrackerCheckpoint EventTracker::record(InstCounterType T,
+                                            MachineInstr &MI) {
   assert(InBlock && "mutating a tracker outside of a block");
   CounterData &CD = Counters[T];
   assert(CD.isTracked() && "recording on an untracked counter");
-  assert(CD.IC->getEvents().contains(Kind) && "event is not on this counter");
-  assert(Increment > 0 && "an event must increment the counter");
-  LLVM_DEBUG(dbgs() << "[EventTracker] Recording " << Kind << " on "
+  const EventTrackerContext::RecordData *Data = Ctx->getOrCreate(&MI, *CD.IC);
+  const unsigned Increment = Data->Increment;
+  LLVM_DEBUG(dbgs() << "[EventTracker] Recording " << Data->Kind << " on "
                     << CD.IC->getName();
              if (Increment != 1) dbgs() << " (x" << Increment << ')';
              dbgs() << ": " << MI);
@@ -250,10 +270,11 @@ EventTrackerCheckpoint EventTracker::record(InstCounterType T, MachineInstr &MI,
   // NOTE: Unlike recordIncomings, we do not merge with a previous record of
   // the same MachineInstr. Having two such records is fine: one is carried
   // over from a backedge and the other is from a more recent iteration.
-  CD.Timeline.emplace_back(MI, IsPersistent, Kind, CD.Clock, RegUnits);
+  // compact() removes the older one.
+  CD.Timeline.push_back({Data, CD.Clock});
 
-  CD.PendingEventsCache |= Kind;
-  for (MCRegUnit RU : RegUnits)
+  CD.PendingEventsCache |= Data->Kind;
+  for (MCRegUnit RU : Data->RUs)
     CD.YoungestByRegUnit[RU] = CD.Clock;
 
   LLVM_DEBUG(if (EventTrackerPrintAll) {
@@ -288,6 +309,7 @@ bool EventTracker::widenCount(CounterData &CD) {
 
 unsigned EventTracker::tryWidening(const EventTracker &Old) {
   assert(MBB == Old.MBB && "widening against the state of another MBB");
+  assert(Ctx == Old.Ctx && "widening against a tracker with another context");
   assert(Counters.size() == Old.Counters.size());
 
   // NOTE: Only counts are widened. We COULD also widen the records (e.g. age
@@ -351,9 +373,9 @@ void EventTracker::drain(InstCounterType T, unsigned N) {
     //       bit more complicated (have to handle potentially dead records) but
     //       may be worth considering later.
     auto *RmEnd = find_if(
-        CD.Timeline, [&](const RecordImpl &R) { return CD.waitOf(R) < N; });
+        CD.Timeline, [&](const TimelineEntry &R) { return CD.waitOf(R) < N; });
     LLVM_DEBUG(
-        for (const RecordImpl &R : make_range(CD.Timeline.begin(), RmEnd)) {
+        for (const TimelineEntry &R : make_range(CD.Timeline.begin(), RmEnd)) {
           dbgs() << "  | Removing ";
           EventTrackerRecord(R, CD).print(dbgs());
         });
@@ -378,7 +400,7 @@ void EventTracker::drainIf(
   CounterData &CD = Counters[T];
   assert(CD.isTracked());
 
-  auto *RmBegin = remove_if(CD.Timeline, [&](const RecordImpl &R) {
+  auto *RmBegin = remove_if(CD.Timeline, [&](const TimelineEntry &R) {
     if (!Pred(EventTrackerRecord(R, CD)))
       return false;
     LLVM_DEBUG({
@@ -411,32 +433,40 @@ void EventTracker::compact() {
     if (!CD.isTracked())
       continue;
 
-    // After compaction, we only want to keep:
-    //  - Records that have at least one unique (RU, Kind) pair for the whole
-    //   timeline. Records with no RUs are checked separately, we also keep
-    //   the most recent one of each HWEvent.
-    //  - Persistent records
+    // After compaction, we only want to keep the youngest record of each
+    // RecordData (older ones would be collapsed by any join anyway), if it is:
+    //  - The youngest of at least one (RU, Kind) pair for the whole timeline.
+    //    Records with no RUs are checked separately: we keep the youngest of
+    //    each Kind.
+    //  - Persistent
     //
     // The reason the stamp is also taken into account is simple: We want to
     // preserve divergent entries. We can have 2 entries at the same stamp, and
-    // we must keep both, not just the first one seen during iteration.
-    HWEvents ExistingWithoutRUs;
+    // we must keep both, not just the first one seen during iteration. This
+    // also makes the result independent of the order of records with the same
+    // stamp.
+    SmallPtrSet<const EventTrackerContext::RecordData *, 16> SeenData;
+    SmallDenseMap<SingleHWEvent::value_type, uint32_t, 8> YoungestWithoutRUs;
     DenseMap<std::pair<MCRegUnit, SingleHWEvent>, uint32_t> Existing;
-    auto RemovePred = [&](const RecordImpl &R) {
+    auto RemovePred = [&](const TimelineEntry &R) {
+      if (!SeenData.insert(R.Data).second)
+        return true;
+
+      const EventTrackerContext::RecordData &D = *R.Data;
       bool MayDelete = true;
-      if (R.RegUnits.empty()) {
-        if (!(ExistingWithoutRUs & R.Kind)) {
-          ExistingWithoutRUs |= R.Kind;
+      if (D.RUs.empty()) {
+        auto [It, Inserted] =
+            YoungestWithoutRUs.try_emplace(D.Kind.rawValue(), R.Stamp);
+        if (Inserted || It->second == R.Stamp)
           MayDelete = false;
-        }
       } else {
-        for (MCRegUnit RU : R.RegUnits) {
-          auto [It, Inserted] = Existing.try_emplace({RU, R.Kind}, R.Stamp);
+        for (MCRegUnit RU : D.RUs) {
+          auto [It, Inserted] = Existing.try_emplace({RU, D.Kind}, R.Stamp);
           if (Inserted || It->second == R.Stamp)
             MayDelete = false;
         }
       }
-      return MayDelete && !R.IsPersistent;
+      return MayDelete && !D.IsPersistent;
     };
     auto It = remove_if(reverse(CD.Timeline), RemovePred);
     LLVM_DEBUG({
@@ -470,6 +500,7 @@ bool EventTracker::isIndeterminate(InstCounterType T) const {
 
 bool EventTracker::isEquivalentTo(const EventTracker &Other) const {
   assert(Counters.size() == Other.Counters.size());
+  assert(Ctx == Other.Ctx && "comparing trackers with different contexts");
   // Timelines are kept sorted by compareRecords, which is a strict total order
   // on the records of a timeline (records with the same MachineInstr are merged
   // at joins, and two records of a MachineInstr recorded in a block have
@@ -510,7 +541,7 @@ void EventTracker::drainCappedRecords(InstCounterType T) {
   // early.
   unsigned NumAboveCap = 0;
   unsigned Cap = CD.IC->getLimit();
-  for (const RecordImpl &R : CD.Timeline) {
+  for (const TimelineEntry &R : CD.Timeline) {
     if (CD.waitOf(R) >= Cap)
       ++NumAboveCap;
     else
@@ -542,7 +573,7 @@ EventTracker::getTimeline(InstCounterType T, ArrayRef<MCRegUnit> Hints) const {
   // it's safe to search purely with the stamp.
   auto It = upper_bound(
       CD.Timeline, *EndStamp,
-      [](unsigned Stamp, const RecordImpl &R) { return Stamp < R.Stamp; });
+      [](unsigned Stamp, const TimelineEntry &R) { return Stamp < R.Stamp; });
   return {map_iterator(CD.Timeline.begin(), Mapper), map_iterator(It, Mapper)};
 }
 
@@ -575,14 +606,13 @@ void EventTracker::verify() const {
     // Check some basic invariants:
     //  - The stamp of a record cannot exceed the clock.
     //  - The wait value of a record cannot exceed the value of the counter.
-    //  - The register units of a record are sorted and unique.
     if (C.Watermark > C.Clock) {
       OnError();
       dbgs() << "Watermark=" << C.Watermark << " Clock=" << C.Clock << '\n';
       llvm_unreachable("watermark is ahead of the clock");
     }
 
-    for (const RecordImpl &CR : C.Timeline) {
+    for (const TimelineEntry &CR : C.Timeline) {
       EventTrackerRecord ETR(CR, C);
       if (CR.Stamp > C.Clock) {
         OnError();
@@ -604,13 +634,19 @@ void EventTracker::verify() const {
         ETR.print(dbgs());
         llvm_unreachable("record wait value is out of range");
       }
+    }
 
-      if (adjacent_find(CR.RegUnits, std::greater_equal<MCRegUnit>()) !=
-          CR.RegUnits.end()) {
-        OnError();
-        dbgs() << "Concerning Record:";
-        ETR.print(dbgs());
-        llvm_unreachable("record register units are not sorted and unique");
+    // Outside of a block, the timeline is compacted: at most one record per
+    // RecordData.
+    if (!InBlock) {
+      SmallPtrSet<const EventTrackerContext::RecordData *, 16> Seen;
+      for (const TimelineEntry &CR : C.Timeline) {
+        if (!Seen.insert(CR.Data).second) {
+          OnError();
+          dbgs() << "Concerning Record:";
+          EventTrackerRecord(CR, C).print(dbgs());
+          llvm_unreachable("compacted timeline has duplicate records");
+        }
       }
     }
 
@@ -685,8 +721,9 @@ void EventTracker::mergeIncomings(CounterData &OldCData,
   // Build the merged state separately, as `this` may be one of the Preds.
   CounterData CData;
   CData.IC = OldCData.IC;
-  // Map of MachineInstr* -> record + merged wait value.
-  DenseMap<MachineInstr *, std::pair<RecordImpl, unsigned>> Acc;
+  // Map of RecordData -> merged wait value. RecordDatas are unique per
+  // (MachineInstr, counter), so this merges the records of each MachineInstr.
+  DenseMap<const EventTrackerContext::RecordData *, uint32_t> Acc;
   // Largest live span (Clock - Watermark) across predecessors. It bounds every
   // merged wait value, and the merged clock is set to it below so that every
   // stamp live in a predecessor can be rebased without underflow.
@@ -704,26 +741,14 @@ void EventTracker::mergeIncomings(CounterData &OldCData,
     assert(PredCData.Watermark <= PredCData.Clock);
     LargestSpan = std::max(LargestSpan, PredCData.Clock - PredCData.Watermark);
 
-    for (const RecordImpl &PredEntry : PredCData.Timeline) {
+    for (const TimelineEntry &PredEntry : PredCData.Timeline) {
       // At a join, collapse records from all predecessors with the same
       // MachineInstr into a single record whose wait value is the minimum
       // across predecessors (i.e. the most conservative one).
       uint32_t Wait = PredCData.waitOf(PredEntry);
-      auto [It, Inserted] = Acc.try_emplace(PredEntry.MI, PredEntry, Wait);
-      if (!Inserted) {
-        // FIXME: Known limitation: records are only identified by their
-        // MachineInstr.
-        assert(It->second.first.Kind == PredEntry.Kind &&
-               "records of the same MachineInstr have different kinds");
-        assert(It->second.first.IsPersistent == PredEntry.IsPersistent &&
-               "records of the same MachineInstr have different IsPersistent "
-               "values");
-        assert(It->second.first.RegUnits == PredEntry.RegUnits &&
-               "records of the same MachineInstr have different register "
-               "units");
-        auto &AccVal = It->second.second;
-        AccVal = std::min(AccVal, Wait);
-      }
+      auto [It, Inserted] = Acc.try_emplace(PredEntry.Data, Wait);
+      if (!Inserted)
+        It->second = std::min(It->second, Wait);
     }
   }
 
@@ -733,14 +758,12 @@ void EventTracker::mergeIncomings(CounterData &OldCData,
   // relative to the clock.
   CData.Clock = LargestSpan;
   CData.Watermark = 0;
-  for (auto &[MI, RecAndWait] : Acc) {
-    auto &[Rec, Wait] = RecAndWait;
-    Rec.Stamp = CData.Clock - Wait;
-    CData.Timeline.push_back(Rec);
-  }
+  for (auto [Data, Wait] : Acc)
+    CData.Timeline.push_back({Data, CData.Clock - Wait});
 
-  // Sort records by descending wait value for consistent iteration.
-  stable_sort(CData.Timeline, compareRecords);
+  // Sort records by descending wait value for consistent iteration. The order
+  // is total, so the iteration order of Acc does not matter.
+  sort(CData.Timeline, compareRecords);
 
   CData.rebuildYoungestByRegUnit();
   CData.PendingEventsCache = calcPendingEvents(CData);
@@ -767,16 +790,15 @@ void EventTracker::recordIncomings(ArrayRef<const EventTracker *> Preds) {
     const InstCounterType T = OldCData.IC->getType();
 
     // Fast path: with a single predecessor, the merged state is the state of
-    // the predecessor, unless records of the same MachineInstr must be
-    // collapsed (e.g. one carried over a backedge and a younger one).
-    const CounterData *SinglePred =
-        Preds.size() == 1 ? &Preds.front()->Counters[T] : nullptr;
-    assert(!SinglePred || SinglePred->IC == OldCData.IC);
-    if (SinglePred && !hasDuplicateMIs(*SinglePred)) {
+    // the predecessor. Its timeline is compacted, so it has at most one record
+    // per MachineInstr and there is nothing to collapse.
+    if (Preds.size() == 1) {
+      const CounterData &SinglePred = Preds.front()->Counters[T];
+      assert(SinglePred.IC == OldCData.IC);
       // Only false if this tracker is its own predecessor (allowed by
       // enterBlock).
-      if (SinglePred != &OldCData)
-        OldCData = *SinglePred;
+      if (&SinglePred != &OldCData)
+        OldCData = SinglePred;
     } else {
       mergeIncomings(OldCData, Preds);
     }

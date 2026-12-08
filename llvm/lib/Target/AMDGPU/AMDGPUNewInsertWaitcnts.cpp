@@ -61,8 +61,9 @@ struct PassOptions {
 };
 
 struct State {
-  State(const MachineBasicBlock &MBB, ArrayRef<AMDGPUInstCounter> Counters)
-      : ET(MBB, Counters), Async(MBB) {}
+  State(EventTrackerContext &Ctx, const MachineBasicBlock &MBB,
+        ArrayRef<AMDGPUInstCounter> Counters)
+      : ET(Ctx, MBB, Counters), Async(MBB) {}
 
   EventTracker ET;
   AsyncMarkState Async;
@@ -87,7 +88,7 @@ public:
         MFI(*MF.getInfo<AMDGPUMachineFunctionInfo>()), TII(*ST.getInstrInfo()),
         TRI(*ST.getRegisterInfo()), MRI(MF.getRegInfo()),
         InstCounters(MFI.getInstCounters()), IV(getIsaVersion(ST.getCPU())),
-        RPO(MF), LoopPreInfo(MF, MLI), TrackedRegUnits(TII, TRI, MRI) {
+        RPO(MF), LoopPreInfo(MF, MLI) {
     SmemCounter = getCounterForEvent(HWEvents::SMEM_ACCESS, InstCounters);
 
     EntryBlocksNeedWaits = !MFI.isEntryFunction() &&
@@ -249,11 +250,6 @@ private:
   /// Records the events of \p MI into \p S.
   void recordEvents(State &S, MachineInstr &MI);
 
-  /// \returns true if the identity of \p MI matters and must be preserved, even
-  /// if another more recent instruction with the same observable properties
-  /// (HWEvent kind, RUs touched) exists.
-  bool recordNeedsIdentity(const MachineInstr &MI) const;
-
   /// Models unknown stores left in flight by a caller or callee (T6).
   void setStateOnFunctionEntryOrReturn(State &S);
 
@@ -339,8 +335,6 @@ private:
   WaitcntRPOInfo RPO;
   PassOptions Opts;
   WaitcntLoopPreheaderInfo LoopPreInfo;
-  /// Owns the register units of the records of every EventTracker.
-  TrackedRegUnitsCache TrackedRegUnits;
   mutable std::optional<PerInstructionCache> PerInstCache;
 
   bool EntryBlocksNeedWaits = false;
@@ -350,10 +344,15 @@ private:
 };
 
 void AMDGPUNewInsertWaitcnts::solve(Solution &Sol) {
+  // Shared by the trackers of every State, so it must outlive them. Local to
+  // solve() since it caches MachineInstr pointers, which apply() may
+  // invalidate.
+  WaitcntEventTrackerContext ETCtx(ST, TII, TRI, MRI, IsExpertMode, IsTgSplit);
+
   // Out state of a given MBB.
   DenseMap<const MachineBasicBlock *, State> OutStates;
   for (const MachineBasicBlock &MBB : MF)
-    OutStates.try_emplace(&MBB, MBB, InstCounters);
+    OutStates.try_emplace(&MBB, ETCtx, MBB, InstCounters);
 
   // MBBs marked for force draining. This means we'll ensure the output state of
   // the block is empty before moving on. This should ideally not be invoked
@@ -396,7 +395,7 @@ void AMDGPUNewInsertWaitcnts::solve(Solution &Sol) {
     // of copying it. If MBB is its own predecessor, its in-state comes from
     // Old.
     State &New = OutStates.at(MBB);
-    State Old = std::exchange(New, State(*MBB, InstCounters));
+    State Old = std::exchange(New, State(ETCtx, *MBB, InstCounters));
     SmallVector<const State *, 4> Preds;
     for (const MachineBasicBlock *P : MBB->predecessors())
       Preds.push_back(P == MBB ? &Old : &OutStates.at(P));
@@ -1079,7 +1078,8 @@ void AMDGPUNewInsertWaitcnts::clearBarrierSCCWrites(State &S,
   // drainIf leaves the count alone. If nothing is left, KM_CNT is empty, like
   // in the old pass when the SCC write was the only pending KM_CNT event. This
   // relies on no KM_CNT event being untracked: barrier signals that write SCC
-  // are never compacted away (see recordNeedsIdentity), and an older record of
+  // are never compacted away (see
+  // WaitcntEventTrackerContext::recordNeedsIdentity), and an older record of
   // any other kind is only compacted away while a younger one of the same kind
   // remains.
   if (S.ET.getTimeline(KM_CNT).empty() && !S.ET.isIndeterminate(KM_CNT))
@@ -1111,7 +1111,7 @@ void AMDGPUNewInsertWaitcnts::recordEvents(State &S, MachineInstr &MI) {
     if (!CounterEvents.any())
       continue;
     // The EventTracker merges records by MachineInstr only, so MI can have at
-    // most one event per counter.
+    // most one event per counter (see WaitcntEventTrackerContext::compute).
     assert(CounterEvents.size() == 1 &&
            "MI has several events on the same counter");
     RecordedEvents |= CounterEvents;
@@ -1123,18 +1123,7 @@ void AMDGPUNewInsertWaitcnts::recordEvents(State &S, MachineInstr &MI) {
     if (T == X_CNT && (S.ET.getPendingEvents(X_CNT) - CounterEvents).any())
       S.ET.drain(X_CNT, 0);
 
-    // V_WMMA_SCALE instructions use the VOP3PX2 encoding, which the hardware
-    // treats as two VOP3P instructions: VA_VDST is incremented twice
-    unsigned Increment = 1;
-    const bool IsPersistent = recordNeedsIdentity(MI);
-
-    if ((T == VA_VDST_RD || T == VA_VDST_WR) &&
-        AMDGPU::getHasMatrixScale(MI.getOpcode()) &&
-        ST.hasVOP3PX2IncrementsVaVdstTwice())
-      Increment = 2;
-    const EventTrackerCheckpoint CP =
-        S.ET.record(T, MI, IsPersistent, SingleHWEvent::encode(CounterEvents),
-                    TrackedRegUnits.getRegUnits(MI, T), Increment);
+    const EventTrackerCheckpoint CP = S.ET.record(T, MI);
     if (shouldUpdateAsyncMark(TII, MI, T))
       S.Async.recordAsync(CP);
   }
@@ -1171,26 +1160,6 @@ void AMDGPUNewInsertWaitcnts::recordEvents(State &S, MachineInstr &MI) {
 
   if (MI.getOpcode() == AMDGPU::ASYNCMARK)
     S.Async.pushMark();
-}
-
-bool AMDGPUNewInsertWaitcnts::recordNeedsIdentity(
-    const MachineInstr &MI) const {
-  // FIXME:
-  // On targets where !hasFlatLgkmVMemCountInOrder, we must keep the
-  // FLAT instructions that can access both LDS and GLOBAL because
-  // they can force us to emit a vmcnt(0) wait.
-  // This is not ideal, all we really need to know is whether one
-  // is pending or not - we don't need full identity.
-  // Can we update the HWEvents set to remove this need ? Same for
-  // PointSampleAccel. Another option is to make the tracker a bit more generic;
-  // allow us to set additional, opaque flags on top of the HWEvent kind? Then
-  // we can mark instructions with interesting properties and leverage that
-  // instead.
-  return TII.isNonAsyncLdsDmaWrite(MI) || TII.isSMRD(MI) ||
-         (!ST.hasFlatLgkmVMemCountInOrder() &&
-          TII.mayAccessVMEMAndLDSThroughFlat(MI, IsTgSplit)) ||
-         mayUsePointSampleAccel(ST, MI) ||
-         SIInstrInfo::isSBarrierSCCWrite(MI.getOpcode());
 }
 
 void AMDGPUNewInsertWaitcnts::setStateOnFunctionEntryOrReturn(State &S) {

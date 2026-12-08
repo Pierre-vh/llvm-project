@@ -62,10 +62,8 @@
 ///
 /// Current short term FIXMEs to do:
 ///   - Improve API a bit:
-///     - Add a "Context" object that needs to be overriden by the client.
-///       - Unique the (MI, Kind, RU) pair into a single pointer
-///       - Holds the InstCounterInfo
-///       - Allows "record" to only need the MI.
+///     - \ref EventTrackerContext:
+///       - Make it hold the InstCounterInfo?
 ///       - Add query to get wait for last (RU, Kind) (or fold into current
 ///       query)
 ///       - Add timeline iterator to iterate most recent records that touch
@@ -96,6 +94,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/iterator_range.h"
 #include "llvm/MC/MCRegister.h"
+#include "llvm/Support/Allocator.h"
 #include <array>
 #include <optional>
 
@@ -105,34 +104,78 @@ class MachineBasicBlock;
 
 namespace AMDGPU {
 
+/// Owns the \ref RecordData of every (MachineInstr, InstCounterType) pair seen
+/// by the \ref EventTracker "EventTrackers" of a MachineFunction, so that
+/// records can be referred to by pointer and compared by identity.
+///
+/// Clients derive from this class and implement \ref compute. All trackers
+/// that exchange state (joins, widening, equivalence) must share the same
+/// context. The context must outlive them.
+class EventTrackerContext {
+public:
+  /// Information about the event of a MachineInstr on one counter. Unique per
+  /// (MachineInstr, InstCounterType) pair within a context.
+  struct RecordData {
+    /// Copies \p RUs (sorted and unique) into the allocator of \p Ctx.
+    RecordData(EventTrackerContext &Ctx, MachineInstr *MI, SingleHWEvent Kind,
+               bool IsPersistent, ArrayRef<MCRegUnit> RUs,
+               uint8_t Increment = 1);
+
+    MachineInstr *MI;
+    SingleHWEvent Kind;
+    /// See \ref EventTracker::exitBlock.
+    bool IsPersistent;
+    /// How many times the event increments the counter (e.g. an instruction
+    /// the hardware issues as several). Never 0. See \ref EventTracker::record.
+    uint8_t Increment;
+    /// Creation index of this RecordData, unique within its context. Set by
+    /// \ref EventTrackerContext::getOrCreate. Used as a deterministic
+    /// tie-breaker when ordering records.
+    unsigned Ord = 0;
+    /// Sorted and unique register units that depend on this record's event.
+    /// TODO?: We could use trailing objects for these but it's a bit overkill
+    /// maybe?
+    ArrayRef<MCRegUnit> RUs;
+  };
+
+  EventTrackerContext() = default;
+  EventTrackerContext(const EventTrackerContext &) = delete;
+  EventTrackerContext &operator=(const EventTrackerContext &) = delete;
+  virtual ~EventTrackerContext();
+
+  /// \returns the unique RecordData of \p MI on the counter of \p IC,
+  /// computing it with \ref compute on first use.
+  const RecordData *getOrCreate(MachineInstr *MI, const AMDGPUInstCounter &IC);
+
+protected:
+  /// Compute the \ref RecordData of a MachineInstr \p MI for a given counter
+  /// \p IC. Called only on cache misses. Must be constructed with this
+  /// context so that its register units are owned by it.
+  virtual RecordData compute(MachineInstr *MI, const AMDGPUInstCounter &IC) = 0;
+
+private:
+  using KeyT = std::pair<MachineInstr *, InstCounterType>;
+  DenseMap<KeyT, const RecordData *> Records;
+  BumpPtrAllocator Alloc;
+  unsigned NextOrd = 0;
+};
+
 namespace et_detail {
 
 /// Storage structure for individual records of events in the EventTracker.
-struct RecordImpl {
-  RecordImpl(MachineInstr &MI, bool IsPersistent, SingleHWEvent Kind,
-             uint32_t Stamp, ArrayRef<MCRegUnit> RegUnits)
-      : MI(&MI), IsPersistent(IsPersistent), Kind(Kind), Stamp(Stamp),
-        RegUnits(RegUnits) {}
-
-  MachineInstr *MI = nullptr;
-  /// See \ref EventTracker::record.
-  bool IsPersistent;
-  SingleHWEvent Kind;
+struct TimelineEntry {
+  const EventTrackerContext::RecordData *Data = nullptr;
 
   /// Value of the owning \ref CounterData::Clock when this record was
   /// inserted. Only meaningful relative to that clock: see
   /// \ref CounterData::waitOf.
   uint32_t Stamp = 0;
-
-  /// Sorted and unique register units that depend on this record's event.
-  /// Not owned: see \ref EventTracker::record.
-  ArrayRef<MCRegUnit> RegUnits;
 };
 
 /// Storage structure for all information pertaining to one InstCounterType in
 /// EventTracker.
 struct CounterData {
-  using TimelineTy = SmallVector<RecordImpl, 8>;
+  using TimelineTy = SmallVector<TimelineEntry, 8>;
   using RegUnitCacheTy = DenseMap<MCRegUnit, uint32_t>;
 
   /// Info about the counter. If nullptr, then this CounterData is invalid and
@@ -173,7 +216,7 @@ struct CounterData {
   bool isTracked() const { return IC != nullptr; }
 
   /// \returns the wait value of \p R, which must belong to this timeline:
-  uint32_t waitOf(const RecordImpl &R) const { return waitOf(R.Stamp); }
+  uint32_t waitOf(const TimelineEntry &R) const { return waitOf(R.Stamp); }
 
   uint32_t waitOf(uint32_t Stamp) const {
     assert(Stamp <= Clock);
@@ -205,15 +248,15 @@ struct CounterData {
 /// for one \ref InstCounterType.
 class EventTrackerRecord {
 public:
-  EventTrackerRecord(const et_detail::RecordImpl &Record,
+  EventTrackerRecord(const et_detail::TimelineEntry &Record,
                      const et_detail::CounterData &CD)
       : Record(&Record), CD(&CD) {}
 
-  MachineInstr *getMI() const { return Record->MI; }
-  SingleHWEvent getKind() const { return Record->Kind; }
+  MachineInstr *getMI() const { return Record->Data->MI; }
+  SingleHWEvent getKind() const { return Record->Data->Kind; }
 
   /// \returns the sorted and unique RUs that depend on this record's event.
-  ArrayRef<MCRegUnit> getRegUnits() const { return Record->RegUnits; }
+  ArrayRef<MCRegUnit> getRegUnits() const { return Record->Data->RUs; }
 
   /// \returns the largest wait value N such that waiting for the counter to
   /// reach N or lower guarantees this record's event has completed.
@@ -232,7 +275,7 @@ public:
   }
 
 private:
-  const et_detail::RecordImpl *Record = nullptr;
+  const et_detail::TimelineEntry *Record = nullptr;
   /// Owning timeline, needed to derive the wait value.
   const et_detail::CounterData *CD = nullptr;
 };
@@ -273,12 +316,12 @@ class EventTrackerRebaser;
 ///
 /// Newly constructed trackers begin as "not in a block".
 class EventTracker {
-  using RecordImpl = et_detail::RecordImpl;
+  using TimelineEntry = et_detail::TimelineEntry;
   using CounterData = et_detail::CounterData;
 
   struct EventTrackerRecordMapper {
     const CounterData *CD = nullptr;
-    EventTrackerRecord operator()(const RecordImpl &RI) const {
+    EventTrackerRecord operator()(const TimelineEntry &RI) const {
       return EventTrackerRecord(RI, *CD);
     }
   };
@@ -287,20 +330,21 @@ public:
   using TimelineIt = mapped_iterator<CounterData::TimelineTy::const_iterator,
                                      EventTrackerRecordMapper>;
 
+  /// \p Ctx provides the \ref EventTrackerContext::RecordData of the
+  /// records. It must outlive the tracker, and be shared by all trackers that
+  /// exchange state.
   /// \p MBB is the MachineBasicBlock for this tracker.
   /// \p CounterInfos describes the available \ref InstCounterType. Counters
   /// unavailable on the target can be omitted (the InstCounterType value does
   /// not have to match the index in \p CounterInfos)
-  EventTracker(const MachineBasicBlock &MBB,
+  EventTracker(EventTrackerContext &Ctx, const MachineBasicBlock &MBB,
                ArrayRef<AMDGPUInstCounter> CounterInfos);
 
   /// Prepare this EventTracker for iteration through its basic block.
   ///
   /// Clears the current state and merges the state of the EventTrackers of
   /// predecessor MBBs. Records of the same MachineInstr are merged and only the
-  /// lowest wait value is kept. A MachineInstr must have the same kind and
-  /// register units in all its records of a counter (asserted).
-  /// Counts are merged by taking the maximum.
+  /// lowest wait value is kept. Counts are merged by taking the maximum.
   ///
   /// \param Preds the EventTrackers of the predecessors of the MBB, in any
   /// order. May contain this EventTracker if the MBB is its own predecessor.
@@ -311,10 +355,10 @@ public:
   EventTrackerRebaser enterBlock(ArrayRef<const EventTracker *> Preds);
 
   /// Ends the visit of the block, which may result in compressing the internal
-  /// state of the tracker to a more efficient state. Only the following records
-  /// are guaranteed to be preserved after:
+  /// state of the tracker to a more efficient state. Only the most recent
+  /// record of each MachineInstr is kept, and only if it is either:
   ///   - The most recent record of a given Kind or (RU, Kind) pair.
-  ///   - Persistent records
+  ///   - Persistent
   /// \pre This tracker is in a block (asserted).
   void exitBlock();
 
@@ -322,23 +366,17 @@ public:
   /// \ref exitBlock.
   bool isInBlock() const { return InBlock; }
 
-  /// Appends a record of \p Kind for \p MI on \p T. Its wait value is 0.
+  /// Appends a record of \p MI on \p T, which starts at a wait value of 0.
+  /// The \ref EventTrackerContext is responsible for computing the relevant
+  /// facts of \p MI on \p T (via \ref EventTrackerContext::RecordData).
   ///
-  /// \param IsPersistent If true, the record is kept by \ref exitBlock even
-  /// when younger records shadow it. Must be the same for all records of
-  /// \p MI on \p T.
-  /// \param RegUnits Sorted and unique. Not owned: must outlive the tracker.
-  /// \param Increment How many times the event increments the counter (e.g.
-  /// an instruction the hardware issues as several). Every pre-existing record
-  /// of \p T ages by \p Increment, and \ref count of \p T grows by
-  /// \p Increment, capped at the limit of \p T.
+  /// Every pre-existing record of \p T ages by the
+  /// \ref EventTrackerContext::RecordData::Increment of the new record, and
+  /// \ref count of \p T grows by it, capped at the limit of \p T.
   ///
   /// \returns the checkpoint of the new event.
   /// \pre This tracker is in a block (asserted).
-  EventTrackerCheckpoint record(InstCounterType T, MachineInstr &MI,
-                                bool IsPersistent, SingleHWEvent Kind,
-                                ArrayRef<MCRegUnit> RegUnits = {},
-                                unsigned Increment = 1);
+  EventTrackerCheckpoint record(InstCounterType T, MachineInstr &MI);
 
   /// \returns the largest wait value N such that waiting for the counter of
   /// \p CP to reach N or lower guarantees that every event recorded at or
@@ -483,6 +521,9 @@ private:
 
   /// Reads the frames of the trackers it translates between.
   friend class EventTrackerRebaser;
+
+  /// Never null. A pointer so that trackers stay copy-assignable.
+  EventTrackerContext *Ctx;
 
   const MachineBasicBlock *MBB;
 

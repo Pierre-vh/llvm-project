@@ -20,7 +20,6 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/MC/MCRegister.h"
-#include "llvm/Support/Allocator.h"
 
 namespace llvm {
 
@@ -144,33 +143,42 @@ void getCallAddrRegUnits(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
                          const MachineInstr &Call,
                          SmallVectorImpl<MCRegUnit> &RegUnits);
 
-/// Per-function cache of \ref getTrackedRegUnits, which is a pure function of
-/// (MI, counter). The arrays it returns are owned by this object and stay
-/// valid for as long as it lives, so they can be stored in records of an
-/// \ref EventTracker (see \ref EventTracker::record). The same (MI, counter)
-/// always returns the same array.
+/// \ref EventTrackerContext of the AMDGPUNewInsertWaitcnts pass: computes the
+/// event kind, persistence and register units of the records of a
+/// MachineInstr on a counter.
 ///
-/// The MachineInstrs must not be modified (or deleted) while the cache is in
+/// The MachineInstrs must not be modified (or deleted) while the context is in
 /// use.
-class TrackedRegUnitsCache {
+class WaitcntEventTrackerContext final : public EventTrackerContext {
 public:
-  TrackedRegUnitsCache(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
-                       const MachineRegisterInfo &MRI)
-      : TII(TII), TRI(TRI), MRI(MRI) {}
+  WaitcntEventTrackerContext(const GCNSubtarget &ST, const SIInstrInfo &TII,
+                             const SIRegisterInfo &TRI,
+                             const MachineRegisterInfo &MRI, bool IsExpertMode,
+                             bool IsTgSplit)
+      : ST(ST), TII(TII), TRI(TRI), MRI(MRI), IsExpertMode(IsExpertMode),
+        IsTgSplit(IsTgSplit) {}
 
-  /// \returns the sorted and unique register units of the records of \p MI on
-  /// counter \p T. See \ref getTrackedRegUnits.
-  ArrayRef<MCRegUnit> getRegUnits(const MachineInstr &MI, InstCounterType T);
+protected:
+  /// The kind (\ref getEventsFor), persistence (\ref recordNeedsIdentity),
+  /// register units (\ref getTrackedRegUnits) and increment of a record are
+  /// pure functions of (\p MI, \p IC) and of the per-function constants held
+  /// by this context. Computing them once per (\p MI, \p IC) instead of on
+  /// every
+  /// \ref EventTracker::record is therefore NFC.
+  RecordData compute(MachineInstr *MI, const AMDGPUInstCounter &IC) override;
 
 private:
+  /// \returns true if the identity of \p MI matters and must be preserved,
+  /// even if another more recent instruction with the same observable
+  /// properties (HWEvent kind, RUs touched) exists.
+  bool recordNeedsIdentity(const MachineInstr &MI) const;
+
+  const GCNSubtarget &ST;
   const SIInstrInfo &TII;
   const SIRegisterInfo &TRI;
   const MachineRegisterInfo &MRI;
-
-  DenseMap<std::pair<const MachineInstr *, InstCounterType>,
-           ArrayRef<MCRegUnit>>
-      Cache;
-  BumpPtrAllocator Alloc;
+  const bool IsExpertMode;
+  const bool IsTgSplit;
 };
 
 /// \returns true if the sorted ranges \p A and \p B have a register unit in
