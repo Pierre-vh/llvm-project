@@ -269,41 +269,68 @@ bool mayStoreToLoadedAddress(const MachineInstr &MI, const MachineInstr &Load);
 bool shouldUpdateAsyncMark(const SIInstrInfo &TII, const MachineInstr &MI,
                            InstCounterType T);
 
+/// A snapshot, taken at an ASYNCMARK, of the youngest async operation (see
+/// \ref shouldUpdateAsyncMark) of each counter. Its checkpoints belong to the
+/// EventTracker of the block that holds the mark.
+class AsyncMark {
+public:
+  /// The counters async operations are recorded on.
+  static constexpr InstCounterType Counters[] = {LOAD_CNT, ASYNC_CNT,
+                                                 TENSOR_CNT};
+
+  /// Records \p CP as the youngest async operation of its counter.
+  void set(EventTrackerCheckpoint CP) { CPs[getSlot(CP.getCounter())] = CP; }
+
+  /// \returns the wait on \p T that this mark requires in \p ET, or
+  /// std::nullopt if there is nothing to wait for.
+  std::optional<unsigned> getWaitValue(InstCounterType T,
+                                       const EventTracker &ET) const;
+
+  /// Merges \p Src, the matching mark of predecessor \p Pred, into this mark,
+  /// so that waiting on the result also waits for everything \p Src waits for.
+  /// \p RB translates the checkpoints of \p Pred.
+  void mergeFrom(const AsyncMark &Src, const EventTrackerRebaser &RB,
+                 const MachineBasicBlock &Pred);
+
+  /// \returns true if this mark in \p ET and \p Other in \p OtherET require
+  /// the same waits.
+  bool hasSameWaitValues(const EventTracker &ET, const AsyncMark &Other,
+                         const EventTracker &OtherET) const;
+
+  /// \returns true if this mark requires no wait in \p ET.
+  bool isDead(const EventTracker &ET) const;
+
+private:
+  /// \returns the index of \p T in \ref Counters (asserted).
+  static unsigned getSlot(InstCounterType T);
+
+  /// Indexed like \ref Counters. std::nullopt: nothing to wait for.
+  std::array<std::optional<EventTrackerCheckpoint>, std::size(Counters)> CPs;
+};
+
 /// State of the async marks (ASYNCMARK / WAIT_ASYNCMARK). Port of the
 /// AsyncMarks and AsyncScore of the old pass, on top of the checkpoints of an
 /// EventTracker: every checkpoint belongs to the tracker of the same block.
 ///
-/// A mark is a snapshot, taken at an ASYNCMARK, of the youngest async
-/// operation (see \ref shouldUpdateAsyncMark) of each counter.
 /// WAIT_ASYNCMARK(N) waits until at most N marks are pending.
-struct AsyncMarkState {
-  /// The counters async operations are recorded on.
-  static constexpr InstCounterType Counters[] = {LOAD_CNT, ASYNC_CNT,
-                                                 TENSOR_CNT};
-  static constexpr unsigned NumCounters = std::size(Counters);
-
+class AsyncMarkState {
+public:
   /// Maximum number of marks kept at a join (see the old pass's
   /// MaxAsyncMarks). Straight-line code can push more.
   static constexpr unsigned MaxMarks = 16;
 
-  /// Checkpoints indexed like \ref Counters. std::nullopt: nothing to wait for.
-  using Snapshot =
-      std::array<std::optional<EventTrackerCheckpoint>, NumCounters>;
-
   explicit AsyncMarkState(const MachineBasicBlock &MBB) : MBB(&MBB) {}
 
-  /// The block of the EventTracker that the checkpoints belong to.
-  const MachineBasicBlock *MBB;
+  /// Records \p CP as the youngest async operation of its counter. It is part
+  /// of the next mark.
+  void recordAsync(EventTrackerCheckpoint CP) { NextMark.set(CP); }
 
-  /// The youngest async operation of each counter (the old pass's AsyncScore).
-  Snapshot LastAsync;
+  /// Pushes the next mark (ASYNCMARK).
+  void pushMark() { Marks.push_back(NextMark); }
 
-  /// Oldest first. Marks whose operations all completed are kept: only their
-  /// number matters.
-  SmallVector<Snapshot, 4> Marks;
-
-  /// \returns the index of \p T in \ref Counters.
-  static unsigned getIndex(InstCounterType T);
+  /// \returns the marks, oldest first. Marks whose operations all completed
+  /// are kept: only their number matters.
+  ArrayRef<AsyncMark> getMarks() const { return Marks; }
 
   /// Resets to the state of a block with no async operation.
   void clear();
@@ -313,20 +340,28 @@ struct AsyncMarkState {
 
   /// Sets this to the join of \p Preds, the states of the predecessors of the
   /// block, whose checkpoints are translated by \p RB. Port of
-  /// mergeAsyncMarks: keeps at most \ref MaxMarks marks, aligned by recency,
-  /// and the youngest checkpoint of each slot.
+  /// mergeAsyncMarks: keeps at most \ref MaxMarks marks, aligned by recency.
   void join(const EventTrackerRebaser &RB,
             ArrayRef<const AsyncMarkState *> Preds);
 
   /// \returns true if this, with \p ET, and \p Other, with \p OtherET, have
-  /// the same number of marks and the same wait values. A dead checkpoint is
-  /// equal to an absent one.
+  /// the same number of marks and require the same waits.
   bool equals(const EventTracker &ET, const AsyncMarkState &Other,
               const EventTracker &OtherET) const;
 
-  /// \returns true if every operation of every checkpoint has completed in
-  /// \p ET.
+  /// \returns true if no mark requires a wait in \p ET.
   bool isDead(const EventTracker &ET) const;
+
+private:
+  /// The block of the EventTracker that the checkpoints belong to.
+  const MachineBasicBlock *MBB;
+
+  /// The youngest async operation of each counter (the old pass's AsyncScore),
+  /// pushed by the next ASYNCMARK.
+  AsyncMark NextMark;
+
+  /// Oldest first.
+  SmallVector<AsyncMark, 4> Marks;
 };
 
 //===----------------------------------------------------------------------===//

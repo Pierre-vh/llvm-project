@@ -699,14 +699,64 @@ bool shouldUpdateAsyncMark(const SIInstrInfo &TII, const MachineInstr &MI,
   return T == LOAD_CNT;
 }
 
-unsigned AsyncMarkState::getIndex(InstCounterType T) {
-  const auto *It = find(Counters, T);
-  assert(It != std::end(Counters) && "not an async counter");
-  return It - std::begin(Counters);
+unsigned AsyncMark::getSlot(InstCounterType T) {
+  switch (T) {
+  case LOAD_CNT:
+    return 0;
+  case ASYNC_CNT:
+    return 1;
+  case TENSOR_CNT:
+    return 2;
+  default:
+    llvm_unreachable("not an async counter");
+  }
+}
+
+std::optional<unsigned> AsyncMark::getWaitValue(InstCounterType T,
+                                                const EventTracker &ET) const {
+  const std::optional<EventTrackerCheckpoint> &CP = CPs[getSlot(T)];
+  if (!CP)
+    return std::nullopt;
+  return ET.getWaitValue(*CP);
+}
+
+void AsyncMark::mergeFrom(const AsyncMark &Src, const EventTrackerRebaser &RB,
+                          const MachineBasicBlock &Pred) {
+  // Keep the youngest checkpoint: max() of the old pass's scores, absent being
+  // the identity.
+  for (const std::optional<EventTrackerCheckpoint> &SrcCP : Src.CPs) {
+    if (!SrcCP)
+      continue;
+    std::optional<EventTrackerCheckpoint> CP = RB.translate(Pred, *SrcCP);
+    if (!CP)
+      continue;
+    std::optional<EventTrackerCheckpoint> &DstCP =
+        CPs[getSlot(CP->getCounter())];
+    if (!DstCP || *DstCP < *CP)
+      DstCP = CP;
+  }
+}
+
+bool AsyncMark::hasSameWaitValues(const EventTracker &ET,
+                                  const AsyncMark &Other,
+                                  const EventTracker &OtherET) const {
+  for (InstCounterType T : Counters) {
+    if (getWaitValue(T, ET) != Other.getWaitValue(T, OtherET))
+      return false;
+  }
+  return true;
+}
+
+bool AsyncMark::isDead(const EventTracker &ET) const {
+  for (InstCounterType T : Counters) {
+    if (getWaitValue(T, ET))
+      return false;
+  }
+  return true;
 }
 
 void AsyncMarkState::clear() {
-  LastAsync = {};
+  NextMark = {};
   Marks.clear();
 }
 
@@ -725,60 +775,37 @@ void AsyncMarkState::join(const EventTrackerRebaser &RB,
   Size = std::min<size_t>(Size, MaxMarks);
   Marks.resize(Size);
 
-  // Keeps the youngest checkpoint: max() of the old pass's scores, absent
-  // being the identity.
-  const auto MergeInto = [&](Snapshot &Dst, const MachineBasicBlock &Pred,
-                             const Snapshot &Src) {
-    for (auto [D, S] : zip_equal(Dst, Src)) {
-      if (!S)
-        continue;
-      std::optional<EventTrackerCheckpoint> CP = RB.translate(Pred, *S);
-      if (CP && (!D || *D < *CP))
-        D = CP;
-    }
-  };
-
   for (const AsyncMarkState *P : Preds) {
-    const MachineBasicBlock &Pred = *P->MBB;
-    MergeInto(LastAsync, Pred, P->LastAsync);
+    NextMark.mergeFrom(P->NextMark, RB, *P->MBB);
     // Align by recency, from the back. Marks older than the MaxMarks youngest
     // are dropped.
-    ArrayRef<Snapshot> PredMarks = ArrayRef(P->Marks).take_back(Size);
-    for (auto [Dst, Src] : zip(reverse(Marks), reverse(PredMarks)))
-      MergeInto(Dst, Pred, Src);
+    ArrayRef<AsyncMark> PredMarks = ArrayRef(P->Marks).take_back(Size);
+    const size_t Offset = Size - PredMarks.size();
+    for (size_t I = 0; I != PredMarks.size(); ++I)
+      Marks[Offset + I].mergeFrom(PredMarks[I], RB, *P->MBB);
   }
 }
 
 bool AsyncMarkState::equals(const EventTracker &ET, const AsyncMarkState &Other,
                             const EventTracker &OtherET) const {
-  using WaitValues = std::array<std::optional<unsigned>, NumCounters>;
-  const auto GetWaitValues = [](const EventTracker &ET, const Snapshot &Snap) {
-    WaitValues Values;
-    for (auto [V, CP] : zip_equal(Values, Snap)) {
-      if (CP)
-        V = ET.getWaitValue(*CP);
-    }
-    return Values;
-  };
-  const auto SameWaitValues = [&](const Snapshot &A, const Snapshot &B) {
-    return GetWaitValues(ET, A) == GetWaitValues(OtherET, B);
-  };
-
   if (Marks.size() != Other.Marks.size() ||
-      !SameWaitValues(LastAsync, Other.LastAsync))
+      !NextMark.hasSameWaitValues(ET, Other.NextMark, OtherET))
     return false;
-  return all_of(zip_equal(Marks, Other.Marks), [&](const auto &Pair) {
-    return SameWaitValues(std::get<0>(Pair), std::get<1>(Pair));
-  });
+  for (size_t I = 0; I != Marks.size(); ++I) {
+    if (!Marks[I].hasSameWaitValues(ET, Other.Marks[I], OtherET))
+      return false;
+  }
+  return true;
 }
 
 bool AsyncMarkState::isDead(const EventTracker &ET) const {
-  const auto IsDead = [&](const Snapshot &Snap) {
-    return none_of(Snap, [&](const std::optional<EventTrackerCheckpoint> &CP) {
-      return CP && ET.getWaitValue(*CP);
-    });
-  };
-  return IsDead(LastAsync) && all_of(Marks, IsDead);
+  if (!NextMark.isDead(ET))
+    return false;
+  for (const AsyncMark &Mark : Marks) {
+    if (!Mark.isDead(ET))
+      return false;
+  }
+  return true;
 }
 
 //===----------------------------------------------------------------------===//

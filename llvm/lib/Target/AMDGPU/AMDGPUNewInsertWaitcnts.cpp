@@ -586,8 +586,8 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsBefore(const State &S,
 Waitcnt AMDGPUNewInsertWaitcnts::getAsyncMarkWait(const State &S, unsigned N,
                                                   unsigned &NumConsumed) const {
   // Marks are consumed from the front.
-  const ArrayRef<AsyncMarkState::Snapshot> Marks =
-      ArrayRef(S.Async.Marks).drop_front(NumConsumed);
+  const ArrayRef<AsyncMark> Marks =
+      S.Async.getMarks().drop_front(NumConsumed);
 
   // Older marks may have been dropped at a join: make sure that a wait is
   // still generated (SIW:1382-1389).
@@ -597,11 +597,9 @@ Waitcnt AMDGPUNewInsertWaitcnts::getAsyncMarkWait(const State &S, unsigned N,
     return {};
 
   Waitcnt W;
-  const AsyncMarkState::Snapshot &Mark = Marks[Marks.size() - N - 1];
-  for (auto [T, CP] : zip_equal(AsyncMarkState::Counters, Mark)) {
-    if (!CP)
-      continue;
-    if (std::optional<unsigned> WaitValue = S.ET.getWaitValue(*CP))
+  const AsyncMark &Mark = Marks[Marks.size() - N - 1];
+  for (InstCounterType T : AsyncMark::Counters) {
+    if (std::optional<unsigned> WaitValue = Mark.getWaitValue(T, S.ET))
       W.add(T, waitFor(S, T, *WaitValue));
   }
   NumConsumed += Marks.size() - N;
@@ -1138,7 +1136,7 @@ void AMDGPUNewInsertWaitcnts::recordEvents(State &S, MachineInstr &MI) {
         S.ET.record(T, MI, IsPersistent, SingleHWEvent::encode(CounterEvents),
                     TrackedRegUnits.getRegUnits(MI, T), Increment);
     if (shouldUpdateAsyncMark(TII, MI, T))
-      S.Async.LastAsync[AsyncMarkState::getIndex(T)] = CP;
+      S.Async.recordAsync(CP);
   }
   assert(RecordedEvents == Events && "event has no counter");
 
@@ -1172,7 +1170,7 @@ void AMDGPUNewInsertWaitcnts::recordEvents(State &S, MachineInstr &MI) {
     S.ET.drain(X_CNT, 0);
 
   if (MI.getOpcode() == AMDGPU::ASYNCMARK)
-    S.Async.Marks.push_back(S.Async.LastAsync);
+    S.Async.pushMark();
 }
 
 bool AMDGPUNewInsertWaitcnts::recordNeedsIdentity(
