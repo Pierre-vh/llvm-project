@@ -254,23 +254,29 @@ static HWEvents getCounterEvents(const GCNSubtarget &ST, InstCounterType T) {
       HWEvents::VMEM_WRITE_ACCESS | HWEvents::SCRATCH_WRITE_ACCESS;
 
   if (!ST.hasExtendedWaitCounts()) {
+    constexpr HWEvents PreGFX12StoreEvents =
+        StoreEvents | HWEvents::FLAT_MIXED_VMEM_WRITE_ACCESS;
     switch (T) {
     case LOAD_CNT: {
-      HWEvents EVs = HWEvents::VMEM_READ_ACCESS |
-                     HWEvents::VMEM_SAMPLER_READ_ACCESS |
-                     HWEvents::VMEM_BVH_READ_ACCESS | HWEvents::VMEM_INV_ACCESS;
+      HWEvents EVs =
+          HWEvents::VMEM_READ_ACCESS | HWEvents::VMEM_SAMPLER_READ_ACCESS |
+          HWEvents::VMEM_SAMPLER_PSA_READ_ACCESS |
+          HWEvents::VMEM_BVH_READ_ACCESS | HWEvents::VMEM_INV_ACCESS |
+          HWEvents::FLAT_VMEM_READ_ACCESS |
+          HWEvents::FLAT_MIXED_VMEM_READ_ACCESS;
       // Without a separate store counter, stores are tracked by LOAD_CNT.
       if (!ST.hasVscnt())
-        EVs |= StoreEvents;
+        EVs |= PreGFX12StoreEvents;
       return EVs;
     }
     case DS_CNT:
       return HWEvents::SMEM_ACCESS | HWEvents::LDS_ACCESS |
-             HWEvents::GDS_ACCESS | HWEvents::SQ_MESSAGE;
+             HWEvents::GDS_ACCESS | HWEvents::SQ_MESSAGE |
+             HWEvents::FLAT_MIXED_LDS_ACCESS;
     case EXP_CNT:
       return ExportEvents;
     case STORE_CNT:
-      return StoreEvents;
+      return PreGFX12StoreEvents;
     default:
       return HWEvents::NONE;
     }
@@ -278,7 +284,8 @@ static HWEvents getCounterEvents(const GCNSubtarget &ST, InstCounterType T) {
 
   switch (T) {
   case LOAD_CNT:
-    return HWEvents::VMEM_READ_ACCESS | HWEvents::VMEM_INV_ACCESS;
+    return HWEvents::VMEM_READ_ACCESS | HWEvents::VMEM_INV_ACCESS |
+           HWEvents::FLAT_VMEM_READ_ACCESS;
   case DS_CNT:
     return HWEvents::LDS_ACCESS | HWEvents::GDS_ACCESS;
   case EXP_CNT:
@@ -286,7 +293,8 @@ static HWEvents getCounterEvents(const GCNSubtarget &ST, InstCounterType T) {
   case STORE_CNT:
     return StoreEvents;
   case SAMPLE_CNT:
-    return HWEvents::VMEM_SAMPLER_READ_ACCESS;
+    return HWEvents::VMEM_SAMPLER_READ_ACCESS |
+           HWEvents::VMEM_SAMPLER_PSA_READ_ACCESS;
   case BVH_CNT:
     return HWEvents::VMEM_BVH_READ_ACCESS;
   case KM_CNT:

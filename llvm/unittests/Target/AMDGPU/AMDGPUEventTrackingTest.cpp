@@ -195,7 +195,7 @@ public:
   TrackerRecordsChecker(const EventTracker &ET, InstCounterType T)
       : Count(ET.count(T)) {
     for (EventTrackerRecord R : ET.getTimeline(T))
-      Records.push_back({R.getMI(), R.getWaitValue()});
+      Records.push_back({R.getMI(/*AllowUnsafe=*/true), R.getWaitValue()});
   }
 
   unsigned getCount() const { return Count; }
@@ -1028,7 +1028,7 @@ TEST_F(AMDGPUGFX12EventTrackingTest, TryWideningCapsGrownCount) {
   EventTrackerCheckpoint CP =
       record(New, LOAD_CNT, L2, /*IsPersistent=*/false, Ev);
   New.drainIf(AMDGPU::LOAD_CNT, [&](const EventTrackerRecord &R) {
-    return R.getMI() == &L1;
+    return R.getMI(/*AllowUnsafe=*/true) == &L1;
   });
   ASSERT_EQ(New.count(AMDGPU::LOAD_CNT), 2u);
   const std::optional<unsigned> WaitBefore = New.getWaitValue(CP);
@@ -1099,7 +1099,7 @@ TEST_F(AMDGPUGFX12EventTrackingTest, TryWideningNoChange) {
     record(Old2, LOAD_CNT, L1, /*IsPersistent=*/false, Ev);
     record(Old2, LOAD_CNT, L2, /*IsPersistent=*/false, Ev);
     Old2.drainIf(AMDGPU::LOAD_CNT, [&](const EventTrackerRecord &R) {
-      return R.getMI() == &L1;
+      return R.getMI(/*AllowUnsafe=*/true) == &L1;
     });
     EventTracker New = Old2;
     New.drain(AMDGPU::LOAD_CNT, 1);
@@ -1505,7 +1505,9 @@ TEST_F(AMDGPUGFX12EventTrackingTest, DrainIf) {
   ASSERT_EQ(ET.getWaitValueForYoungest(T, RU(2)), 1u);
 
   // Remove L1, in the middle of the timeline.
-  ET.drainIf(T, [&](const EventTrackerRecord &R) { return R.getMI() == &L1; });
+  ET.drainIf(T, [&](const EventTrackerRecord &R) {
+    return R.getMI(/*AllowUnsafe=*/true) == &L1;
+  });
 #if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
   ET.verify();
 #endif
@@ -1826,7 +1828,9 @@ body:             |
   // First visit: A = 1, B = 0. Remove A: the span (2) now exceeds the largest
   // wait value (0).
   EventTracker &ET = VisitLoop();
-  ET.drainIf(T, [&](const EventTrackerRecord &R) { return R.getMI() == &A; });
+  ET.drainIf(T, [&](const EventTrackerRecord &R) {
+    return R.getMI(/*AllowUnsafe=*/true) == &A;
+  });
   {
     auto LoadCnt = TrackerRecordsChecker(ET, T);
     EXPECT_EQ(LoadCnt.getCount(), 2u);
@@ -1974,7 +1978,9 @@ TEST_F(AMDGPUGFX12EventTrackingTest, CheckpointOutlivesRecord) {
   EventTracker &ET = enterBlock(BB0);
   Checkpoint PA = record(ET, T, A, /*IsPersistent=*/false, Read, RU(1));
   record(ET, T, B, /*IsPersistent=*/false, Read, RU(2));
-  ET.drainIf(T, [&](const EventTrackerRecord &R) { return R.getMI() == &A; });
+  ET.drainIf(T, [&](const EventTrackerRecord &R) {
+    return R.getMI(/*AllowUnsafe=*/true) == &A;
+  });
   ASSERT_EQ(ET.getWaitValueForYoungest(T, RU(1)), std::nullopt);
   EXPECT_EQ(ET.getWaitValue(PA), 1u);
 }
@@ -2170,7 +2176,7 @@ TEST_F(AMDGPUGFX12EventTrackingTest, ExitBlockKeepsPersistentRecords) {
       {AMDGPU::GLOBAL_LOAD_DWORD, 2},
       {AMDGPU::GLOBAL_LOAD_DWORD, 0},
   }));
-  EXPECT_EQ((*ET.getTimeline(T).begin()).getMI(), &A);
+  EXPECT_EQ((*ET.getTimeline(T).begin()).getMI(/*AllowUnsafe=*/true), &A);
 }
 
 /// The context computes the RecordData of each (MI, counter) once, and gives

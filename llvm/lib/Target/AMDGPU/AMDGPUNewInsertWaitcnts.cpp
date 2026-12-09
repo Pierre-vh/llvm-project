@@ -74,12 +74,6 @@ struct State {
   }
 };
 
-/// Per-instruction cache of information to avoid expensive recomputations
-/// whenever we analyze a record. This is cleared whenever the timeline changes.
-struct PerInstructionCache {
-  std::optional<bool> HasPendingFlat;
-};
-
 class AMDGPUNewInsertWaitcnts {
 public:
   AMDGPUNewInsertWaitcnts(MachineFunction &MF, MachineLoopInfo &MLI,
@@ -335,7 +329,6 @@ private:
   WaitcntRPOInfo RPO;
   PassOptions Opts;
   WaitcntLoopPreheaderInfo LoopPreInfo;
-  mutable std::optional<PerInstructionCache> PerInstCache;
 
   bool EntryBlocksNeedWaits = false;
   bool OptNone = false;
@@ -566,8 +559,10 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsBefore(const State &S,
   }
 
   if (Preceding.SeenLDSDirectWait) {
+    // LDS DMA writes are persistent (see
+    // WaitcntEventTrackerContext::recordNeedsIdentity).
     waitForMatchingRecords(Rest, S, LOAD_CNT, [&](const auto &R) {
-      return TII.isNonAsyncLdsDmaWrite(*R.getMI());
+      return R.isPersistent() && TII.isNonAsyncLdsDmaWrite(*R.getMI());
     });
   }
 
@@ -848,14 +843,16 @@ void AMDGPUNewInsertWaitcnts::addDependencyWaits(
 
   const auto IsNotInOrderWrite = [&](const EventTrackerRecord &R) {
     return regUnitsOverlap(R.getRegUnits(), Q.UnlessInOrderWriteUnits) &&
-           !isInOrderVGPRWrite(ST, MI, *R.getMI());
+           !isInOrderVGPRWrite(ST, MI, R.getKind());
   };
   const auto IsLDSDirWrite = [&](const EventTrackerRecord &R) {
     return HWEvents(R.getKind()) == HWEvents::EXP_LDS_ACCESS &&
            regUnitsOverlap(R.getRegUnits(), Q.LDSDirOnlyUnits);
   };
+  // Only LDS DMA writes and SMEM loads can be memory dependencies, and they are
+  // persistent (see WaitcntEventTrackerContext::recordNeedsIdentity).
   const auto IsMemDep = [&](const EventTrackerRecord &R) {
-    return hasMemDependencyOn(Q, MI, *R.getMI());
+    return R.isPersistent() && hasMemDependencyOn(Q, MI, *R.getMI());
   };
 
   // Each step below only tightens W[T], and waitForMatchingRecords stops at
@@ -941,7 +938,8 @@ bool AMDGPUNewInsertWaitcnts::hasMemDependencyOn(const DependencyQuery &Q,
 bool AMDGPUNewInsertWaitcnts::isOutOfOrder(const State &S,
                                            InstCounterType T) const {
   static constexpr HWEvents ExtendedImageEvents =
-      HWEvents::VMEM_SAMPLER_READ_ACCESS | HWEvents::VMEM_BVH_READ_ACCESS;
+      HWEvents::VMEM_SAMPLER_READ_ACCESS |
+      HWEvents::VMEM_SAMPLER_PSA_READ_ACCESS | HWEvents::VMEM_BVH_READ_ACCESS;
 
   // Port of counterOutOfOrder (SIW:1568-1605). The pending events of T are the
   // kinds of the records in T's timeline.
@@ -965,6 +963,13 @@ bool AMDGPUNewInsertWaitcnts::isOutOfOrder(const State &S,
     return true;
 
   if (T == LOAD_CNT) {
+    // Reads through generic FLAT instructions are equivalent to
+    // VMEM_READ_ACCESS.
+    if (Events.contains(HWEvents::FLAT_VMEM_READ_ACCESS)) {
+      Events -= HWEvents::FLAT_VMEM_READ_ACCESS;
+      Events |= HWEvents::VMEM_READ_ACCESS;
+    }
+
     // Without extended counters, sampler/BVH reads are equivalent to
     // VMEM_READ_ACCESS.
     if (!ST.hasExtendedWaitCounts() && (Events & ExtendedImageEvents).any()) {
@@ -974,6 +979,14 @@ bool AMDGPUNewInsertWaitcnts::isOutOfOrder(const State &S,
 
     // GLOBAL_INV/BUFFER_INV complete in order with VMEM_READ_ACCESS.
     Events -= HWEvents::VMEM_INV_ACCESS;
+  }
+
+  // The LDS side of a FLAT that may access VMEM and LDS is equivalent to
+  // LDS_ACCESS. Waits for such FLATs are forced to 0 separately (see
+  // flatForcesZero).
+  if (T == DS_CNT && Events.contains(HWEvents::FLAT_MIXED_LDS_ACCESS)) {
+    Events -= HWEvents::FLAT_MIXED_LDS_ACCESS;
+    Events |= HWEvents::LDS_ACCESS;
   }
 
   return Events.size() > 1;
@@ -1011,7 +1024,8 @@ Waitcnt AMDGPUNewInsertWaitcnts::simplifySoftWait(const State &S,
 Waitcnt AMDGPUNewInsertWaitcnts::removeVmemInvOnlyWait(const State &S,
                                                        Waitcnt W) const {
   static constexpr HWEvents VmemStoreEvents =
-      HWEvents::VMEM_WRITE_ACCESS | HWEvents::SCRATCH_WRITE_ACCESS;
+      HWEvents::VMEM_WRITE_ACCESS | HWEvents::SCRATCH_WRITE_ACCESS |
+      HWEvents::FLAT_MIXED_VMEM_WRITE_ACCESS;
 
   // GLOBAL_INV/BUFFER_INV increment LOAD_CNT but write no VGPRs, so a wait
   // that only drains them can be dropped. On targets without vscnt, stores are
@@ -1069,9 +1083,10 @@ void AMDGPUNewInsertWaitcnts::clearBarrierSCCWrites(State &S,
   // matching SCC write is removed.
   const int64_t BarrierId = MI.getOperand(0).getImm();
   S.ET.drainIf(KM_CNT, [&](const EventTrackerRecord &R) {
+    if (HWEvents(R.getKind()) != HWEvents::SCC_WRITE)
+      return false;
     const MachineInstr &P = *R.getMI();
-    return HWEvents(R.getKind()) == HWEvents::SCC_WRITE &&
-           P.getOpcode() == AMDGPU::S_BARRIER_SIGNAL_ISFIRST_IMM &&
+    return P.getOpcode() == AMDGPU::S_BARRIER_SIGNAL_ISFIRST_IMM &&
            P.getOperand(0).getImm() == BarrierId;
   });
 
@@ -1249,17 +1264,6 @@ void AMDGPUNewInsertWaitcnts::waitForMatchingRecords(
   }
 }
 
-static bool hasPendingFlat(const EventTracker &ET, const SIInstrInfo &TII,
-                           bool IsTgSplit) {
-  const auto IsPendingFlat = [&](const EventTrackerRecord &R) {
-    // FIXME?: We could gain some precision by not checking records that will be
-    // drained by the current waitcnt (if we had access to that).
-    return TII.mayAccessVMEMAndLDSThroughFlat(*R.getMI(), IsTgSplit);
-  };
-  return any_of(ET.getTimeline(DS_CNT), IsPendingFlat) ||
-         any_of(ET.getTimeline(LOAD_CNT), IsPendingFlat);
-}
-
 bool AMDGPUNewInsertWaitcnts::flatForcesZero(const State &S,
                                              InstCounterType T) const {
   // A pending FLAT that may access both VMEM and LDS can decrement either
@@ -1267,18 +1271,14 @@ bool AMDGPUNewInsertWaitcnts::flatForcesZero(const State &S,
   if ((T != LOAD_CNT && T != DS_CNT) || ST.hasFlatLgkmVMemCountInOrder())
     return false;
 
-  if (PerInstCache && PerInstCache->HasPendingFlat) {
-#ifdef EXPENSIVE_CHECKS
-    assert(*PerInstCache->HasPendingFlat ==
-           hasPendingFlat(S.ET, TII, IsTgSplit));
-#endif
-    return *PerInstCache->HasPendingFlat;
-  }
-  bool Res = hasPendingFlat(S.ET, TII, IsTgSplit);
-
-  if (PerInstCache)
-    PerInstCache->HasPendingFlat = Res;
-  return Res;
+  // FIXME?: We could gain some precision by not checking records that will be
+  // drained by the current waitcnt (if we had access to that).
+  static constexpr HWEvents MixedFlatEvents =
+      HWEvents::FLAT_MIXED_VMEM_READ_ACCESS |
+      HWEvents::FLAT_MIXED_VMEM_WRITE_ACCESS | HWEvents::FLAT_MIXED_LDS_ACCESS;
+  return ((S.ET.getPendingEvents(LOAD_CNT) | S.ET.getPendingEvents(DS_CNT)) &
+          MixedFlatEvents)
+      .any();
 }
 
 bool AMDGPUNewInsertWaitcnts::willNeedWaitZero(const State &S,
@@ -1399,10 +1399,6 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
     Solution::WaitPoint &WP = BS.emplace_back();
     WP.MI = &MI;
 
-    // The first part of the loop computes dependencies without changing the TL.
-    // Enable the per-inst cache.
-    PerInstCache.emplace();
-
     // PWA contains the waits carried from the previous MI we visited. Think of
     // it as a "wait-after", but instead of adding a new kind of wait point for
     // that, we just carry it and add it to the "wait-before" of the next
@@ -1427,10 +1423,6 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
     // before it.
     Waitcnt ApplyOnly;
     Waitcnt W = getWaitsBefore(S, &MI, Preceding, Extra, &ApplyOnly);
-
-    // From here on now, we'll change the TL by applying waits and adding new
-    // events. Disable the PerInstCache so it cannot go stale.
-    PerInstCache.reset();
 
     applyWait(S, W.combined(ApplyOnly));
     S.Async.eraseOldestMarks(NumAsyncMarksToErase);

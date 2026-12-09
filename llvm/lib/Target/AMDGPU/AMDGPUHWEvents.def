@@ -53,8 +53,13 @@ AMDGPU_HW_EVENT(VGPR_FLAT_READ,             28) /* read VGPR source in FLAT */
 AMDGPU_HW_EVENT(VGPR_VMEM_READ,             29) /* read VGPR source in other VMEM */
 AMDGPU_HW_EVENT(ASYNC_ACCESS,               30) /* access that uses ASYNC_CNT */
 AMDGPU_HW_EVENT(TENSOR_ACCESS,              31) /* access that uses TENSOR_CNT */
+AMDGPU_HW_EVENT(VMEM_SAMPLER_PSA_READ_ACCESS, 32) /* vmem SAMPLER read that may use point sample acceleration */
+AMDGPU_HW_EVENT(FLAT_VMEM_READ_ACCESS,      33) /* vmem read through a generic FLAT instruction */
+AMDGPU_HW_EVENT(FLAT_MIXED_VMEM_READ_ACCESS, 34) /* vmem read through a FLAT that may access VMEM and LDS (pre-gfx10 only) */
+AMDGPU_HW_EVENT(FLAT_MIXED_VMEM_WRITE_ACCESS, 35) /* vmem write through a FLAT that may access VMEM and LDS (pre-gfx10 only) */
+AMDGPU_HW_EVENT(FLAT_MIXED_LDS_ACCESS,      36) /* lds access through a FLAT that may access VMEM and LDS (pre-gfx10 only) */
 
-AMDGPU_LAST_HW_EVENT(TENSOR_ACCESS)
+AMDGPU_LAST_HW_EVENT(FLAT_MIXED_LDS_ACCESS)
 
 
 // clang-format on

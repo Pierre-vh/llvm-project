@@ -186,10 +186,11 @@ void EventTrackerRecord::print(raw_ostream &OS, bool PrintMI,
   interleaveComma(
       map_range(getRegUnits(), [](MCRegUnit RU) { return unsigned(RU); }), OS);
   OS << "]: ";
-  if (PrintMI && getMI())
-    OS << *getMI();
+  MachineInstr *MI = getMI(/*AllowUnsafe=*/true);
+  if (PrintMI && MI)
+    OS << *MI;
   else
-    OS << "MI@" << (void *)getMI() << '\n';
+    OS << "MI@" << (void *)MI << '\n';
 }
 
 #if !defined(NDEBUG) || defined(LLVM_ENABLE_DUMP)

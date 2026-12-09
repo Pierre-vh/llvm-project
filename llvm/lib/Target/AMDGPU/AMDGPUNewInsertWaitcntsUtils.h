@@ -49,11 +49,6 @@ bool isFunctionReturn(const MachineInstr &MI);
 /// \returns true if \p MI accesses VMEM
 bool isVmemAccess(const SIInstrInfo &TII, const MachineInstr &MI);
 
-/// \returns true if \p ST supports point sample acceleration and \p MI is an
-/// image instruction it may be applied to. Whether it is actually applied is
-/// decided by the hardware, so this is conservative.
-bool mayUsePointSampleAccel(const GCNSubtarget &ST, const MachineInstr &MI);
-
 /// \returns true if the first non-meta instruction at or after \p It is
 /// S_ENDPGM, continuing into the next blocks in layout order when the end of
 /// \p MBB is reached.
@@ -185,14 +180,15 @@ private:
 /// common.
 bool regUnitsOverlap(ArrayRef<MCRegUnit> A, ArrayRef<MCRegUnit> B);
 
-/// \returns true if the pending VGPR write of \p P lands in order with the
-/// VGPR write of \p MI, so that \p MI needs no WAW wait for it. If \p P does
-/// not only update VM_CNT (i.e. FLAT), its write is assumed to be in order,
-/// like in the old pass. This is an unverified assumption.
+/// \returns true if a pending VGPR write of kind \p PendingKind lands in order
+/// with the VGPR write of \p MI, so that \p MI needs no WAW wait for it. If
+/// \p PendingKind is a read through a generic FLAT instruction, its write is
+/// assumed to be in order, like in the old pass. This is an unverified
+/// assumption.
 /// \pre \p MI writes VGPRs and only updates VM_CNT, and the target writes
 /// VGPRs in order.
 bool isInOrderVGPRWrite(const GCNSubtarget &ST, const MachineInstr &MI,
-                        const MachineInstr &P);
+                        HWEvents PendingKind);
 
 /// Per-(MI, counter) dependency check inputs that don't depend on the
 /// record being checked, nor on the state. This is computed once (see

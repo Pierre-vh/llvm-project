@@ -84,8 +84,14 @@ HWEvents getSimplifiedVMEMEventsFor(const MachineInstr &Inst,
     return HWEvents::VMEM_WRITE_ACCESS;
   }
 
-  if (SIInstrInfo::isFLAT(Inst))
-    return HWEvents::VMEM_READ_ACCESS;
+  if (SIInstrInfo::isFLAT(Inst)) {
+    // Reads through a generic FLAT instruction have their own event: whether
+    // they write their VGPRs in order with other VMEM reads differs from
+    // FLAT global and scratch reads.
+    if (SIInstrInfo::isFLATGlobal(Inst) || SIInstrInfo::isFLATScratch(Inst))
+      return HWEvents::VMEM_READ_ACCESS;
+    return HWEvents::FLAT_VMEM_READ_ACCESS;
+  }
 
   if (SIInstrInfo::isImage(Inst)) {
     const AMDGPU::MIMGInfo *Info = AMDGPU::getMIMGInfo(Inst.getOpcode());
@@ -98,8 +104,14 @@ HWEvents getSimplifiedVMEMEventsFor(const MachineInstr &Inst,
     // We have to make an additional check for isVSAMPLE here since some
     // instructions don't have a sampler, but are still classified as sampler
     // instructions for the purposes of e.g. waitcnt.
-    if (BaseInfo->Sampler || BaseInfo->MSAA || SIInstrInfo::isVSAMPLE(Inst))
+    if (BaseInfo->Sampler || BaseInfo->MSAA || SIInstrInfo::isVSAMPLE(Inst)) {
+      // Point sample acceleration may turn the sample into a plain read, so
+      // its VGPR writes are not in order with other samples.
+      if (BaseInfo->PointSampleAccel && SIInstrInfo::isMIMG(Inst) &&
+          TII.getSubtarget().hasPointSampleAccel())
+        return HWEvents::VMEM_SAMPLER_PSA_READ_ACCESS;
       return HWEvents::VMEM_SAMPLER_READ_ACCESS;
+    }
   }
 
   return HWEvents::VMEM_READ_ACCESS;
@@ -121,15 +133,27 @@ static HWEvents getEventsForImpl(const MachineInstr &Inst,
       return getSimplifiedVMEMEventsFor(Inst, TII);
 
     assert(Inst.mayLoadOrStore());
+    // Before GFX10, a FLAT that may access both VMEM and LDS can decrement
+    // either counter early, so it has its own events on both counters.
+    const bool IsMixed = !ST.hasFlatLgkmVMemCountInOrder() &&
+                         TII.mayAccessVMEMAndLDSThroughFlat(Inst, TgSplit);
     HWEvents E = HWEvents::NONE;
     if (TII.mayAccessVMEMThroughFlat(Inst)) {
       if (ST.hasWaitXcnt() && ST.isXNACKEnabled())
         E |= HWEvents::VMEM_GROUP;
-      E |= getSimplifiedVMEMEventsFor(Inst, TII);
+      HWEvents VMEMEvents = getSimplifiedVMEMEventsFor(Inst, TII);
+      if (IsMixed) {
+        constexpr HWEvents WriteEvents =
+            HWEvents::VMEM_WRITE_ACCESS | HWEvents::SCRATCH_WRITE_ACCESS;
+        VMEMEvents = (VMEMEvents & WriteEvents).any()
+                         ? HWEvents::FLAT_MIXED_VMEM_WRITE_ACCESS
+                         : HWEvents::FLAT_MIXED_VMEM_READ_ACCESS;
+      }
+      E |= VMEMEvents;
     }
 
     if (TII.mayAccessLDSThroughFlat(Inst, TgSplit))
-      E |= HWEvents::LDS_ACCESS;
+      E |= IsMixed ? HWEvents::FLAT_MIXED_LDS_ACCESS : HWEvents::LDS_ACCESS;
 
     if (SIInstrInfo::usesASYNC_CNT(Inst))
       E |= HWEvents::ASYNC_ACCESS;

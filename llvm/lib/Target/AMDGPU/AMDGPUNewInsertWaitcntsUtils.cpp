@@ -49,15 +49,6 @@ bool isVmemAccess(const SIInstrInfo &TII, const MachineInstr &MI) {
          (TII.isVMEM(MI) && !getMUBUFIsBufferInv(MI.getOpcode()));
 }
 
-bool mayUsePointSampleAccel(const GCNSubtarget &ST, const MachineInstr &MI) {
-  if (!ST.hasPointSampleAccel() || !SIInstrInfo::isMIMG(MI))
-    return false;
-
-  const MIMGInfo *Info = getMIMGInfo(MI.getOpcode());
-  const MIMGBaseOpcodeInfo *BaseInfo = getMIMGBaseOpcodeInfo(Info->BaseOpcode);
-  return BaseInfo->PointSampleAccel;
-}
-
 bool isNextNonMetaEndpgm(MachineBasicBlock &MBB,
                          MachineBasicBlock::instr_iterator It) {
   MachineFunction::iterator BlockIt = MBB.getIterator();
@@ -380,21 +371,14 @@ void getCallAddrRegUnits(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
 
 bool WaitcntEventTrackerContext::recordNeedsIdentity(
     const MachineInstr &MI) const {
-  // FIXME:
-  // On targets where !hasFlatLgkmVMemCountInOrder, we must keep the
-  // FLAT instructions that can access both LDS and GLOBAL because
-  // they can force us to emit a vmcnt(0) wait.
-  // This is not ideal, all we really need to know is whether one
-  // is pending or not - we don't need full identity.
-  // Can we update the HWEvents set to remove this need ? Same for
-  // PointSampleAccel. Another option is to make the tracker a bit more generic;
-  // allow us to set additional, opaque flags on top of the HWEvent kind? Then
-  // we can mark instructions with interesting properties and leverage that
-  // instead.
+  // Everything else the pass needs to know about a record must be modeled by
+  // its HWEvent kind and register units, as non-persistent records may be
+  // shadowed by younger ones with the same (RU, kind) pairs.
+  //
+  // LDS DMA writes and SMEM loads are checked against memory accesses with
+  // alias analysis. Barrier signals that write SCC are matched by their
+  // barrier ID (see clearBarrierSCCWrites).
   return TII.isNonAsyncLdsDmaWrite(MI) || TII.isSMRD(MI) ||
-         (!ST.hasFlatLgkmVMemCountInOrder() &&
-          TII.mayAccessVMEMAndLDSThroughFlat(MI, IsTgSplit)) ||
-         mayUsePointSampleAccel(ST, MI) ||
          SIInstrInfo::isSBarrierSCCWrite(MI.getOpcode());
 }
 
@@ -445,38 +429,27 @@ static bool updatesVMCntOnly(const MachineInstr &MI) {
          SIInstrInfo::isFLATGlobal(MI) || SIInstrInfo::isFLATScratch(MI);
 }
 
-/// \returns the events that a VGPR written by the VMEM instruction \p MI is
-/// pending on.
-static HWEvents getVGPRWriteEvents(const GCNSubtarget &ST,
-                                   const SIInstrInfo &TII,
-                                   const MachineInstr &MI) {
-  HWEvents Events = getSimplifiedVMEMEventsFor(MI, TII);
-  if (mayUsePointSampleAccel(ST, MI))
-    Events |= HWEvents::VMEM_READ_ACCESS;
-  return Events;
-}
-
 bool isInOrderVGPRWrite(const GCNSubtarget &ST, const MachineInstr &MI,
-                        const MachineInstr &P) {
+                        HWEvents PendingKind) {
   assert(updatesVMCntOnly(MI) && ST.hasVmemWriteVgprInOrder());
+  assert(PendingKind.size() == 1 && "expected the kind of a single record");
   // The negation of SIW:2507-2511, per pending write instead of for the union
   // of all pending writes to the register: the old pass waits for every
   // pending write as soon as one of them is not in order.
   //
-  // Writes that don't only update VM_CNT (i.e. FLAT) are assumed to be in
-  // order, like in the old pass, which does not track their events
-  // (SIW:1014-1027). This is an unverified assumption.
-  if (!updatesVMCntOnly(P))
+  // Reads through generic FLAT instructions are assumed to be in order, like
+  // in the old pass, which does not track their events (SIW:1014-1027). This
+  // is an unverified assumption.
+  if ((PendingKind & (HWEvents::FLAT_VMEM_READ_ACCESS |
+                      HWEvents::FLAT_MIXED_VMEM_READ_ACCESS))
+          .any())
     return true;
 
   // Pending writes of the same VMEM kind as MI land in order with it. Point
-  // sample acceleration may turn MI into a plain read, which is only in order
-  // with plain reads.
-  const SIInstrInfo &TII = *ST.getInstrInfo();
-  HWEvents InOrderEvents = getSimplifiedVMEMEventsFor(MI, TII);
-  if (mayUsePointSampleAccel(ST, MI))
-    InOrderEvents &= HWEvents::VMEM_READ_ACCESS;
-  return !(getVGPRWriteEvents(ST, TII, P) - InOrderEvents).any();
+  // sample acceleration may turn a sample into a plain read, so a sample that
+  // may use it is not in order with any other write.
+  const HWEvents Kind = getSimplifiedVMEMEventsFor(MI, *ST.getInstrInfo());
+  return PendingKind == Kind && Kind != HWEvents::VMEM_SAMPLER_PSA_READ_ACCESS;
 }
 
 /// \returns the other 16-bit half of \p Reg if \p Reg is a 16-bit register,

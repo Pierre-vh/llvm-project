@@ -245,13 +245,17 @@ class WaitcntGeneratorPreGFX12 final : public WaitcntGenerator {
   static constexpr const HWEvents
       WaitEventMaskForInstPreGFX12[AMDGPU::NUM_INST_CNTS] = {
           HWEvents::VMEM_READ_ACCESS | HWEvents::VMEM_SAMPLER_READ_ACCESS |
-              HWEvents::VMEM_BVH_READ_ACCESS | HWEvents::VMEM_INV_ACCESS,
+              HWEvents::VMEM_SAMPLER_PSA_READ_ACCESS |
+              HWEvents::VMEM_BVH_READ_ACCESS | HWEvents::VMEM_INV_ACCESS |
+              HWEvents::FLAT_VMEM_READ_ACCESS |
+              HWEvents::FLAT_MIXED_VMEM_READ_ACCESS,
           HWEvents::SMEM_ACCESS | HWEvents::LDS_ACCESS | HWEvents::GDS_ACCESS |
-              HWEvents::SQ_MESSAGE,
+              HWEvents::SQ_MESSAGE | HWEvents::FLAT_MIXED_LDS_ACCESS,
           HWEvents::EXP_GPR_LOCK | HWEvents::GDS_GPR_LOCK |
               HWEvents::VMW_GPR_LOCK | HWEvents::EXP_PARAM_ACCESS |
               HWEvents::EXP_POS_ACCESS | HWEvents::EXP_LDS_ACCESS,
-          HWEvents::VMEM_WRITE_ACCESS | HWEvents::SCRATCH_WRITE_ACCESS,
+          HWEvents::VMEM_WRITE_ACCESS | HWEvents::SCRATCH_WRITE_ACCESS |
+              HWEvents::FLAT_MIXED_VMEM_WRITE_ACCESS,
           HWEvents::NONE,
           HWEvents::NONE,
           HWEvents::NONE,
@@ -289,14 +293,16 @@ protected:
   bool IsExpertMode;
   static constexpr const HWEvents
       WaitEventMaskForInstGFX12Plus[AMDGPU::NUM_INST_CNTS] = {
-          HWEvents::VMEM_READ_ACCESS | HWEvents::VMEM_INV_ACCESS,
+          HWEvents::VMEM_READ_ACCESS | HWEvents::VMEM_INV_ACCESS |
+              HWEvents::FLAT_VMEM_READ_ACCESS,
           HWEvents::LDS_ACCESS | HWEvents::GDS_ACCESS,
           HWEvents::EXP_GPR_LOCK | HWEvents::GDS_GPR_LOCK |
               HWEvents::VMW_GPR_LOCK | HWEvents::EXP_PARAM_ACCESS |
               HWEvents::EXP_POS_ACCESS | HWEvents::EXP_LDS_ACCESS,
 
           HWEvents::VMEM_WRITE_ACCESS | HWEvents::SCRATCH_WRITE_ACCESS,
-          HWEvents::VMEM_SAMPLER_READ_ACCESS,
+          HWEvents::VMEM_SAMPLER_READ_ACCESS |
+              HWEvents::VMEM_SAMPLER_PSA_READ_ACCESS,
           HWEvents::VMEM_BVH_READ_ACCESS,
 
           HWEvents::SMEM_ACCESS | HWEvents::SQ_MESSAGE | HWEvents::SCC_WRITE,
@@ -1565,11 +1571,19 @@ bool WaitcntBrackets::counterOutOfOrder(AMDGPU::InstCounterType T) const {
 
     HWEvents Events = PendingEvents & Context->getWaitEvents(T);
 
+    // Reads through generic FLAT instructions are equivalent to
+    // VMEM_READ_ACCESS for the counter.
+    if (Events.contains(HWEvents::FLAT_VMEM_READ_ACCESS)) {
+      Events -= HWEvents::FLAT_VMEM_READ_ACCESS;
+      Events |= HWEvents::VMEM_READ_ACCESS;
+    }
+
     // If the target does not have extended counters, VMEM_BVH/SAMPLE_READ
     // events are equivalent to VMEM_READ_ACCESS. We do not go out of order in
     // such cases.
     static constexpr HWEvents ExtendedImageEvents =
-        HWEvents::VMEM_SAMPLER_READ_ACCESS | HWEvents::VMEM_BVH_READ_ACCESS;
+        HWEvents::VMEM_SAMPLER_READ_ACCESS |
+        HWEvents::VMEM_SAMPLER_PSA_READ_ACCESS | HWEvents::VMEM_BVH_READ_ACCESS;
     if (!Context->ST.hasExtendedWaitCounts() &&
         (Events & ExtendedImageEvents).any()) {
       Events -= ExtendedImageEvents;
@@ -1581,6 +1595,16 @@ bool WaitcntBrackets::counterOutOfOrder(AMDGPU::InstCounterType T) const {
     // completion.
     Events -= HWEvents::VMEM_INV_ACCESS;
 
+    return Events.size() > 1;
+  }
+
+  // The LDS side of a FLAT that may access VMEM and LDS is equivalent to
+  // LDS_ACCESS for the counter. Waits for such FLATs are forced to 0
+  // separately (see hasPendingFlat).
+  if (T == AMDGPU::DS_CNT && hasPendingEvent(HWEvents::FLAT_MIXED_LDS_ACCESS)) {
+    HWEvents Events = PendingEvents & Context->getWaitEvents(T);
+    Events -= HWEvents::FLAT_MIXED_LDS_ACCESS;
+    Events |= HWEvents::LDS_ACCESS;
     return Events.size() > 1;
   }
 

@@ -252,8 +252,25 @@ public:
                      const et_detail::CounterData &CD)
       : Record(&Record), CD(&CD) {}
 
-  MachineInstr *getMI() const { return Record->Data->MI; }
+  /// \returns the MachineInstr of this record. Asserts that the record is
+  /// persistent unless \p AllowUnsafe is true.
+  ///
+  /// A non-persistent record may be shadowed by a younger record with the same
+  /// (RU, kind) pairs and removed at a join (see \ref EventTracker::exitBlock),
+  /// so its MachineInstr may not be the one a given path left pending.
+  /// Checking properties of it is unsafe: the kind and register units are
+  /// expected to model all the knowledge needed about a non-persistent record.
+  /// \p AllowUnsafe is meant for debugging and identity comparisons.
+  MachineInstr *getMI(bool AllowUnsafe = false) const {
+    assert((AllowUnsafe || isPersistent()) &&
+           "inspecting the MachineInstr of a non-persistent record");
+    return Record->Data->MI;
+  }
   SingleHWEvent getKind() const { return Record->Data->Kind; }
+
+  /// \returns true if this record is never shadowed by younger records (see
+  /// \ref EventTracker::exitBlock).
+  bool isPersistent() const { return Record->Data->IsPersistent; }
 
   /// \returns the sorted and unique RUs that depend on this record's event.
   ArrayRef<MCRegUnit> getRegUnits() const { return Record->Data->RUs; }
@@ -270,7 +287,8 @@ public:
 #endif
 
   bool operator==(const EventTrackerRecord &Other) const {
-    return getMI() == Other.getMI() && getKind() == Other.getKind() &&
+    return getMI(/*AllowUnsafe=*/true) == Other.getMI(/*AllowUnsafe=*/true) &&
+           getKind() == Other.getKind() &&
            getWaitValue() == Other.getWaitValue();
   }
 
