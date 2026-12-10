@@ -277,11 +277,12 @@ private:
   /// Sets \p W[T] to 0 if anything is pending on \p T.
   void waitForAll(Waitcnt &W, const State &S, InstCounterType T);
 
-  /// Adds to \p W the wait on \p T for the youngest persistent record
-  /// matching \p Pred (see \ref EventTracker::getPersistentRecords).
-  void waitForMatchingRecords(
-      Waitcnt &W, const State &S, InstCounterType T,
-      function_ref<bool(const EventTrackerRecord &)> Pred) const;
+  /// Adds to \p W the wait on \p T for the youngest persistent record whose
+  /// MachineInstr matches \p Pred.
+  /// See \ref EventTracker::findPersistentRecord.
+  void
+  waitForMatchingRecords(Waitcnt &W, const State &S, InstCounterType T,
+                         function_ref<bool(const MachineInstr &)> Pred) const;
 
   /// Adds to \p W the wait on \p T for the youngest record matching \p Args,
   /// if any. \p Args are forwarded after \p T to
@@ -566,8 +567,8 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsBefore(const State &S,
   if (Preceding.SeenLDSDirectWait) {
     // LDS DMA writes are persistent (see
     // WaitcntEventTrackerContext::recordNeedsIdentity).
-    waitForMatchingRecords(Rest, S, LOAD_CNT, [&](const auto &R) {
-      return TII.isNonAsyncLdsDmaWrite(*R.getMI());
+    waitForMatchingRecords(Rest, S, LOAD_CNT, [&](const MachineInstr &P) {
+      return TII.isNonAsyncLdsDmaWrite(P);
     });
   }
 
@@ -856,8 +857,8 @@ void AMDGPUNewInsertWaitcnts::addDependencyWaits(
   // persistent (see WaitcntEventTrackerContext::recordNeedsIdentity), so their
   // records can be iterated.
   if (Q.hasMemChecks()) {
-    waitForMatchingRecords(W, S, T, [&](const EventTrackerRecord &R) {
-      return hasMemDependencyOn(Q, MI, *R.getMI());
+    waitForMatchingRecords(W, S, T, [&](const MachineInstr &P) {
+      return hasMemDependencyOn(Q, MI, P);
     });
   }
 }
@@ -1050,10 +1051,10 @@ void AMDGPUNewInsertWaitcnts::clearBarrierSCCWrites(State &S,
   const int64_t BarrierId = MI.getOperand(0).getImm();
   // Barrier signals that write SCC are persistent (see
   // WaitcntEventTrackerContext::recordNeedsIdentity), so drainIf sees them.
-  S.ET.drainIf(KM_CNT, [&](const EventTrackerRecord &R) {
-    if (HWEvents(R.getKind()) != HWEvents::SCC_WRITE)
+  S.ET.drainIf(KM_CNT, [&](const EventTracker::RecordData &R) {
+    if (HWEvents(R.Kind) != HWEvents::SCC_WRITE)
       return false;
-    const MachineInstr &P = *R.getMI();
+    const MachineInstr &P = *R.MI;
     return P.getOpcode() == AMDGPU::S_BARRIER_SIGNAL_ISFIRST_IMM &&
            P.getOperand(0).getImm() == BarrierId;
   });
@@ -1209,26 +1210,27 @@ void AMDGPUNewInsertWaitcnts::waitForAll(Waitcnt &W, const State &S,
 
 void AMDGPUNewInsertWaitcnts::waitForMatchingRecords(
     Waitcnt &W, const State &S, InstCounterType T,
-    function_ref<bool(const EventTrackerRecord &)> Pred) const {
+    function_ref<bool(const MachineInstr &)> Pred) const {
   const unsigned CurWait = W.get(T);
   if (CurWait == 0)
     return; // nothing we do here can tighten the wait.
 
-  // The timeline is sorted by descending wait value, so walking it in reverse
-  // visits the youngest records first. The first match has the minimum wait
-  // value, i.e. the strongest wait any match would need: stop there.
+  // Records are visited youngest first, so the first match has the minimum
+  // wait value, i.e. the strongest wait any match would need: stop there.
   const bool WillNeedWaitZero = willNeedWaitZero(S, T);
-  for (const EventTrackerRecord &R : reverse(S.ET.getPersistentRecords(T))) {
-    // Stop the visit if nothing we do here can tighten the wait.
-    if (R.getWaitValue() >= CurWait && !WillNeedWaitZero)
-      return;
-
-    if (!Pred(R))
-      continue;
-
-    W.add(T, waitFor(S, T, R.getWaitValue()));
-    return;
-  }
+  std::optional<uint32_t> Found;
+  S.ET.findPersistentRecord(
+      T, [&](const EventTracker::RecordData &R, uint32_t WaitValue) {
+        // Stop the visit if nothing we do here can tighten the wait.
+        if (WaitValue >= CurWait && !WillNeedWaitZero)
+          return true;
+        if (!Pred(*R.MI))
+          return false;
+        Found = WaitValue;
+        return true;
+      });
+  if (Found)
+    W.add(T, waitFor(S, T, *Found));
 }
 
 bool AMDGPUNewInsertWaitcnts::flatForcesZero(const State &S,

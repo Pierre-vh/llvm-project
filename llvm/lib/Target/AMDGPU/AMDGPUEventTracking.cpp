@@ -83,6 +83,20 @@ static bool regUnitsOverlap(ArrayRef<MCRegUnit> A, ArrayRef<MCRegUnit> B) {
   return false;
 }
 
+static void printEntry(raw_ostream &OS, const TimelineEntry &R,
+                       const CounterData &CD) {
+  const EventTrackerContext::RecordData &RD = *R.Data;
+  OS << "Record Kind=" << RD.Kind << " WaitValue=" << CD.waitOf(R)
+     << " RegUnits=[";
+  interleaveComma(map_range(RD.RUs, [](MCRegUnit RU) { return unsigned(RU); }),
+                  OS);
+  OS << "]: ";
+  if (RD.MI)
+    OS << *RD.MI;
+  else
+    OS << "MI@null\n";
+}
+
 static void printCounterData(raw_ostream &OS, const CounterData &CD,
                              unsigned Indent = 0) {
   assert(CD.isTracked());
@@ -91,7 +105,7 @@ static void printCounterData(raw_ostream &OS, const CounterData &CD,
                     << ", Indeterminate=" << CD.IsIndeterminate << ")\n";
   for (const TimelineEntry &CR : CD.Timeline) {
     OS.indent(Indent + 2);
-    EventTrackerRecord(CR, CD).print(OS);
+    printEntry(OS, CR, CD);
   }
 }
 } // namespace
@@ -193,28 +207,6 @@ EventTrackerContext::getOrCreate(MachineInstr *MI,
   assert(Inserted && "RecordData computed twice");
   return RD;
 }
-
-void EventTrackerRecord::print(raw_ostream &OS, bool PrintMI,
-                               unsigned Indent) const {
-  OS.indent(Indent) << "Record Kind=" << getKind()
-                    << " WaitValue=" << getWaitValue() << " RegUnits=[";
-  interleaveComma(
-      map_range(getRegUnits(), [](MCRegUnit RU) { return unsigned(RU); }), OS);
-  OS << "]: ";
-  MachineInstr *MI = getMI(/*AllowUnsafe=*/true);
-  if (PrintMI && MI)
-    OS << *MI;
-  else
-    OS << "MI@" << (void *)MI << '\n';
-}
-
-#if !defined(NDEBUG) || defined(LLVM_ENABLE_DUMP)
-LLVM_DUMP_METHOD void EventTrackerRecord::dump() const {
-  dbgs() << '\n';
-  print(dbgs(), /*PrintMI=*/true);
-  dbgs() << '\n';
-}
-#endif
 
 EventTracker::EventTracker(EventTrackerContext &Ctx,
                            const MachineBasicBlock &MBB,
@@ -393,7 +385,7 @@ void EventTracker::drain(InstCounterType T, unsigned N) {
     LLVM_DEBUG(
         for (const TimelineEntry &R : make_range(CD.Timeline.begin(), RmEnd)) {
           dbgs() << "  | Removing ";
-          EventTrackerRecord(R, CD).print(dbgs());
+          printEntry(dbgs(), R, CD);
         });
     CD.eraseOldest(RmEnd - CD.Timeline.begin());
 
@@ -410,20 +402,20 @@ void EventTracker::drain(InstCounterType T, unsigned N) {
 #endif
 }
 
-void EventTracker::drainIf(
-    InstCounterType T, function_ref<bool(const EventTrackerRecord &)> Pred) {
+void EventTracker::drainIf(InstCounterType T,
+                           function_ref<bool(const RecordData &)> Pred) {
   assert(InBlock && "mutating a tracker outside of a block");
   CounterData &CD = Counters[T];
   assert(CD.isTracked());
 
   auto *RmBegin = remove_if(CD.Timeline, [&](const TimelineEntry &R) {
     // Non-persistent records are not visible to clients.
-    if (!R.Data->IsPersistent || !Pred(EventTrackerRecord(R, CD)))
+    if (!R.Data->IsPersistent || !Pred(*R.Data))
       return false;
     LLVM_DEBUG({
       dbgs() << "[EventTracker] DrainIf " << getInstCounterName(T)
              << ": removing ";
-      EventTrackerRecord(R, CD).print(dbgs());
+      printEntry(dbgs(), R, CD);
     });
     return true;
   });
@@ -568,12 +560,17 @@ void EventTracker::drainCappedRecords(InstCounterType T) {
   CD.eraseOldest(NumAboveCap);
 }
 
-iterator_range<EventTracker::PersistentRecordIt>
-EventTracker::getPersistentRecords(InstCounterType T) const {
+bool EventTracker::findPersistentRecord(
+    InstCounterType T,
+    function_ref<bool(const RecordData &, uint32_t WaitValue)> Fn) const {
   const CounterData &CD = Counters[T];
-  return make_filter_range(
-      map_range(CD.Timeline, EventTrackerRecordMapper{&CD}),
-      IsPersistentRecord());
+  // The timeline is sorted by descending wait value: walk it in reverse to
+  // visit the youngest records first.
+  for (const TimelineEntry &R : reverse(CD.Timeline)) {
+    if (R.Data->IsPersistent && Fn(*R.Data, CD.waitOf(R)))
+      return true;
+  }
+  return false;
 }
 
 std::optional<unsigned>
@@ -644,7 +641,6 @@ void EventTracker::verify() const {
     }
 
     for (const TimelineEntry &CR : C.Timeline) {
-      EventTrackerRecord ETR(CR, C);
       if (CR.Stamp > C.Clock) {
         OnError();
         dbgs() << "Concerning Record: Stamp=" << CR.Stamp
@@ -662,7 +658,7 @@ void EventTracker::verify() const {
       if (C.waitOf(CR) > C.Count && !isCapped(C)) {
         OnError();
         dbgs() << "Concerning Record:";
-        ETR.print(dbgs());
+        printEntry(dbgs(), CR, C);
         llvm_unreachable("record wait value is out of range");
       }
     }
@@ -675,7 +671,7 @@ void EventTracker::verify() const {
         if (!Seen.insert(CR.Data).second) {
           OnError();
           dbgs() << "Concerning Record:";
-          EventTrackerRecord(CR, C).print(dbgs());
+          printEntry(dbgs(), CR, C);
           llvm_unreachable("compacted timeline has duplicate records");
         }
       }

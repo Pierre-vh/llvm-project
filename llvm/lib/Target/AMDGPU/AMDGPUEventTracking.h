@@ -13,11 +13,12 @@
 /// outstanding and how far back they are, but does not directly compute waits.
 ///
 ///   - \ref CounterInfo: constant per-counter description (events, limit).
-///   - \ref EventTrackerRecord: a view of an event of a MachineInstr on a
-///     counter: its kind (\ref SingleHWEvent), the register units that depend
-///     on its completion (e.g. written by a load, read by an export), and a
-///     wait value: the largest N such that waiting for the counter to reach N
-///     or lower guarantees that the event has completed.
+///   - \ref EventTrackerContext::RecordData: the event of a MachineInstr on a
+///     counter: its kind (\ref SingleHWEvent) and the register units that
+///     depend on its completion (e.g. written by a load, read by an export).
+///     Each record in flight also has a wait value: the largest N such that
+///     waiting for the counter to reach N or lower guarantees that the event
+///     has completed.
 ///   - \ref EventTracker: per-MBB state; for each counter, a count and a
 ///     timeline of records sorted by descending wait value.
 ///     Driven by the client during an RPO dataflow analysis:
@@ -43,8 +44,8 @@
 /// \ref EventTracker::getWaitValueForYoungest). Anything else (memory
 /// dependencies through alias analysis, LDS DMA, flat quirks, in-order VGPR
 /// writes, ...) belongs in client helpers built on top of these queries, or
-/// that iterate the persistent records (see
-/// \ref EventTracker::getPersistentRecords). Keep it that way: new kinds of
+/// that visit the persistent records (see
+/// \ref EventTracker::findPersistentRecord). Keep it that way: new kinds of
 /// state should not be added here unless they are needed to answer such
 /// questions efficiently.
 ///
@@ -250,66 +251,12 @@ struct CounterData {
 };
 } // namespace et_detail
 
-/// A view into a record within the \ref EventTracker's timeline
-/// for one \ref InstCounterType.
-class EventTrackerRecord {
-public:
-  EventTrackerRecord(const et_detail::TimelineEntry &Record,
-                     const et_detail::CounterData &CD)
-      : Record(&Record), CD(&CD) {}
-
-  /// \returns the MachineInstr of this record. Asserts that the record is
-  /// persistent unless \p AllowUnsafe is true.
-  ///
-  /// A non-persistent record may be shadowed by a younger record with the same
-  /// (RU, kind) pairs and removed at a join (see \ref EventTracker::exitBlock),
-  /// so its MachineInstr may not be the one a given path left pending.
-  /// Checking properties of it is unsafe: the kind and register units are
-  /// expected to model all the knowledge needed about a non-persistent record.
-  /// \p AllowUnsafe is meant for debugging and identity comparisons.
-  MachineInstr *getMI(bool AllowUnsafe = false) const {
-    assert((AllowUnsafe || isPersistent()) &&
-           "inspecting the MachineInstr of a non-persistent record");
-    return Record->Data->MI;
-  }
-  SingleHWEvent getKind() const { return Record->Data->Kind; }
-
-  /// \returns true if this record is never shadowed by younger records (see
-  /// \ref EventTracker::exitBlock).
-  bool isPersistent() const { return Record->Data->IsPersistent; }
-
-  /// \returns the sorted and unique RUs that depend on this record's event.
-  ArrayRef<MCRegUnit> getRegUnits() const { return Record->Data->RUs; }
-
-  /// \returns the largest wait value N such that waiting for the counter to
-  /// reach N or lower guarantees this record's event has completed.
-  /// Conservative across merged paths.
-  uint32_t getWaitValue() const { return CD->waitOf(*Record); }
-
-  void print(raw_ostream &OS, bool PrintMI = true, unsigned Indent = 0) const;
-
-#if !defined(NDEBUG) || defined(LLVM_ENABLE_DUMP)
-  LLVM_DUMP_METHOD void dump() const;
-#endif
-
-  bool operator==(const EventTrackerRecord &Other) const {
-    return getMI(/*AllowUnsafe=*/true) == Other.getMI(/*AllowUnsafe=*/true) &&
-           getKind() == Other.getKind() &&
-           getWaitValue() == Other.getWaitValue();
-  }
-
-private:
-  const et_detail::TimelineEntry *Record = nullptr;
-  /// Owning timeline, needed to derive the wait value.
-  const et_detail::CounterData *CD = nullptr;
-};
-
 class EventTrackerCheckpoint;
 class EventTrackerRebaser;
 
 /// Per-MBB tracking context which tracks the current value (count) of each
-/// instruction counter and the timeline of \ref EventTrackerRecord
-/// for each instruction counter.
+/// instruction counter and the timeline of records for each instruction
+/// counter.
 ///
 /// This class is only responsible for tracking records for every
 /// \ref InstCounterType. It does not deal with calculating the waitcnts needed,
@@ -343,24 +290,8 @@ class EventTracker {
   using TimelineEntry = et_detail::TimelineEntry;
   using CounterData = et_detail::CounterData;
 
-  struct EventTrackerRecordMapper {
-    const CounterData *CD = nullptr;
-    EventTrackerRecord operator()(const TimelineEntry &RI) const {
-      return EventTrackerRecord(RI, *CD);
-    }
-  };
-
-  struct IsPersistentRecord {
-    bool operator()(const EventTrackerRecord &R) const {
-      return R.isPersistent();
-    }
-  };
-
-  using TimelineIt = mapped_iterator<CounterData::TimelineTy::const_iterator,
-                                     EventTrackerRecordMapper>;
-
 public:
-  using PersistentRecordIt = filter_iterator<TimelineIt, IsPersistentRecord>;
+  using RecordData = EventTrackerContext::RecordData;
 
   /// \p Ctx provides the \ref EventTrackerContext::RecordData of the
   /// records. It must outlive the tracker, and be shared by all trackers that
@@ -453,8 +384,7 @@ public:
   /// \pre Every removed record has completed on every path where it exists.
   /// The caller is responsible for this: the tracker cannot check it.
   /// \pre This tracker is in a block (asserted).
-  void drainIf(InstCounterType T,
-               function_ref<bool(const EventTrackerRecord &)> Pred);
+  void drainIf(InstCounterType T, function_ref<bool(const RecordData &)> Pred);
 
   /// Mark \p T as being indeterminate, which means that we only track a subset
   /// of events.
@@ -490,14 +420,15 @@ public:
   /// \pre This tracker is in a block (asserted).
   void drainCappedRecords(InstCounterType T);
 
-  /// \returns the persistent records of \p T that are in flight (not
-  /// drained), sorted by descending wait value (oldest first).
-  /// Non-persistent records are never visible: use
+  /// Visits the persistent records of \p T that are in flight (not drained),
+  /// youngest first (ascending wait value), until \p Fn returns true. \p Fn
+  /// receives the record and its wait value, and must not modify the tracker.
+  /// Non-persistent records are never visited: use
   /// \ref getWaitValueForYoungest to query them.
-  /// The returned iterators are invalidated whenever the timeline changes (e.g.
-  /// \ref record, \ref drain, \ref enterBlock, \ref exitBlock).
-  iterator_range<PersistentRecordIt>
-  getPersistentRecords(InstCounterType T) const;
+  /// \returns true if \p Fn returned true.
+  bool findPersistentRecord(
+      InstCounterType T,
+      function_ref<bool(const RecordData &, uint32_t WaitValue)> Fn) const;
 
   /// \returns the largest wait value N such that waiting for the counter \p T
   /// to reach N or lower guarantees that the youngest record having any of
