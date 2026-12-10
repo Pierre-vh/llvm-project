@@ -407,20 +407,6 @@ WaitcntEventTrackerContext::compute(MachineInstr *MI,
                     recordNeedsIdentity(*MI), RegUnits, Increment);
 }
 
-bool regUnitsOverlap(ArrayRef<MCRegUnit> A, ArrayRef<MCRegUnit> B) {
-  assert(is_sorted(A) && is_sorted(B));
-  const auto *I = A.begin(), *J = B.begin();
-  while (I != A.end() && J != B.end()) {
-    if (*I < *J)
-      ++I;
-    else if (*J < *I)
-      ++J;
-    else
-      return true;
-  }
-  return false;
-}
-
 /// \returns true if \p MI is a memory access that only increments the vector
 /// memory counter. Generic FLAT instructions may also access LDS and are
 /// excluded.

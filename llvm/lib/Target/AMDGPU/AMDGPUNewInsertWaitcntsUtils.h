@@ -176,10 +176,6 @@ private:
   const bool IsTgSplit;
 };
 
-/// \returns true if the sorted ranges \p A and \p B have a register unit in
-/// common.
-bool regUnitsOverlap(ArrayRef<MCRegUnit> A, ArrayRef<MCRegUnit> B);
-
 /// \returns true if a pending VGPR write of kind \p PendingKind lands in order
 /// with the VGPR write of \p MI, so that \p MI needs no WAW wait for it. If
 /// \p PendingKind is a read through a generic FLAT instruction, its write is

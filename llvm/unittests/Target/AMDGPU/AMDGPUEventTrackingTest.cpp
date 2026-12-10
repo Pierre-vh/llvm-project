@@ -194,7 +194,7 @@ class TrackerRecordsChecker {
 public:
   TrackerRecordsChecker(const EventTracker &ET, InstCounterType T)
       : Count(ET.count(T)) {
-    for (EventTrackerRecord R : ET.getTimeline(T))
+    for (EventTrackerRecord R : ET.getPersistentRecords(T))
       Records.push_back({R.getMI(/*AllowUnsafe=*/true), R.getWaitValue()});
   }
 
@@ -786,12 +786,12 @@ body:             |
 
   // Fill the counter up to just before the cap.
   for (unsigned I = 0; I < Limit - 1; ++I)
-    record(ET, LOAD_CNT, Load, /*IsPersistent=*/false, Ev);
+    record(ET, LOAD_CNT, Load, /*IsPersistent=*/true, Ev);
   EXPECT_EQ(ET.count(AMDGPU::LOAD_CNT), Limit - 1);
   EXPECT_FALSE(ET.isCapped(AMDGPU::LOAD_CNT));
 
   // One more event reaches the cap.
-  record(ET, LOAD_CNT, Load, /*IsPersistent=*/false, Ev);
+  record(ET, LOAD_CNT, Load, /*IsPersistent=*/true, Ev);
   EXPECT_EQ(ET.count(AMDGPU::LOAD_CNT), Limit);
   EXPECT_TRUE(ET.isCapped(AMDGPU::LOAD_CNT));
 
@@ -799,7 +799,7 @@ body:             |
   // still increment the wait value of existing records.
   constexpr unsigned Extra = 5;
   for (unsigned I = 0; I < Extra; ++I)
-    record(ET, LOAD_CNT, Load, /*IsPersistent=*/false, Ev);
+    record(ET, LOAD_CNT, Load, /*IsPersistent=*/true, Ev);
   EXPECT_EQ(ET.count(AMDGPU::LOAD_CNT), Limit);
   EXPECT_TRUE(ET.isCapped(AMDGPU::LOAD_CNT));
 
@@ -828,7 +828,7 @@ body:             |
 
   // The counter can be capped again afterwards.
   for (unsigned I = 0; I < Limit; ++I)
-    record(ET, LOAD_CNT, Load, /*IsPersistent=*/false, Ev);
+    record(ET, LOAD_CNT, Load, /*IsPersistent=*/true, Ev);
   EXPECT_EQ(ET.count(AMDGPU::LOAD_CNT), Limit);
   EXPECT_TRUE(ET.isCapped(AMDGPU::LOAD_CNT));
 }
@@ -864,8 +864,8 @@ body:             |
   ASSERT_GT(Limit, 4u);
   const SingleHWEvent Ev = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
 
-  record(ET, LOAD_CNT, Load, /*IsPersistent=*/false, Ev);
-  record(ET, LOAD_CNT, Load2, /*IsPersistent=*/false, Ev, /*RegUnits=*/{},
+  record(ET, LOAD_CNT, Load, /*IsPersistent=*/true, Ev);
+  record(ET, LOAD_CNT, Load2, /*IsPersistent=*/true, Ev, /*RegUnits=*/{},
          /*Increment=*/2);
   {
     auto LoadCnt = TrackerRecordsChecker(ET, AMDGPU::LOAD_CNT);
@@ -877,7 +877,7 @@ body:             |
   }
 
   // A regular event after it ages every record by 1.
-  record(ET, LOAD_CNT, Load, /*IsPersistent=*/false, Ev);
+  record(ET, LOAD_CNT, Load, /*IsPersistent=*/true, Ev);
   {
     auto LoadCnt = TrackerRecordsChecker(ET, AMDGPU::LOAD_CNT);
     EXPECT_EQ(LoadCnt.getCount(), 4u);
@@ -891,9 +891,9 @@ body:             |
   // Fill the counter up to 1 below the cap, then go over it with an increment
   // of 2: the count is clamped to the cap.
   while (ET.count(AMDGPU::LOAD_CNT) < Limit - 1)
-    record(ET, LOAD_CNT, Load, /*IsPersistent=*/false, Ev);
+    record(ET, LOAD_CNT, Load, /*IsPersistent=*/true, Ev);
   EXPECT_FALSE(ET.isCapped(AMDGPU::LOAD_CNT));
-  record(ET, LOAD_CNT, Load2, /*IsPersistent=*/false, Ev, /*RegUnits=*/{},
+  record(ET, LOAD_CNT, Load2, /*IsPersistent=*/true, Ev, /*RegUnits=*/{},
          /*Increment=*/2);
   EXPECT_EQ(ET.count(AMDGPU::LOAD_CNT), Limit);
   EXPECT_TRUE(ET.isCapped(AMDGPU::LOAD_CNT));
@@ -901,7 +901,7 @@ body:             |
   // Once capped, the count no longer moves, but older records still age by 2.
   const unsigned OldestWait =
       TrackerRecordsChecker(ET, AMDGPU::LOAD_CNT).front().WaitValue;
-  record(ET, LOAD_CNT, Load2, /*IsPersistent=*/false, Ev, /*RegUnits=*/{},
+  record(ET, LOAD_CNT, Load2, /*IsPersistent=*/true, Ev, /*RegUnits=*/{},
          /*Increment=*/2);
   {
     auto LoadCnt = TrackerRecordsChecker(ET, AMDGPU::LOAD_CNT);
@@ -941,7 +941,7 @@ body:             |
 
   // Not capped: nothing is removed.
   for (unsigned I = 0; I < 3; ++I)
-    record(ET, LOAD_CNT, Load, /*IsPersistent=*/false, Ev);
+    record(ET, LOAD_CNT, Load, /*IsPersistent=*/true, Ev);
   ASSERT_FALSE(ET.isCapped(AMDGPU::LOAD_CNT));
   ET.drainCappedRecords(AMDGPU::LOAD_CNT);
   {
@@ -953,7 +953,7 @@ body:             |
   // Capped, with Extra records at or above the cap.
   constexpr unsigned Extra = 4;
   for (unsigned I = 3; I < Cap + Extra; ++I)
-    record(ET, LOAD_CNT, Load, /*IsPersistent=*/false, Ev);
+    record(ET, LOAD_CNT, Load, /*IsPersistent=*/true, Ev);
   ASSERT_TRUE(ET.isCapped(AMDGPU::LOAD_CNT));
   ASSERT_EQ(TrackerRecordsChecker(ET, AMDGPU::LOAD_CNT).size(), Cap + Extra);
 
@@ -974,7 +974,7 @@ body:             |
 
   // One more event brings the oldest record's wait value to the cap; it is
   // removed again.
-  record(ET, LOAD_CNT, Load, /*IsPersistent=*/false, Ev);
+  record(ET, LOAD_CNT, Load, /*IsPersistent=*/true, Ev);
   EXPECT_EQ(TrackerRecordsChecker(ET, AMDGPU::LOAD_CNT).front().WaitValue, Cap);
   ET.drainCappedRecords(AMDGPU::LOAD_CNT);
   {
@@ -1017,16 +1017,16 @@ TEST_F(AMDGPUGFX12EventTrackingTest, TryWideningCapsGrownCount) {
   // Old: L1, L2, then wait until only L2 may be in flight. Count is 1.
   EventTracker Old(Ctx, BB0, Counters);
   Old.enterBlock({});
-  record(Old, LOAD_CNT, L1, /*IsPersistent=*/false, Ev);
-  record(Old, LOAD_CNT, L2, /*IsPersistent=*/false, Ev);
+  record(Old, LOAD_CNT, L1, /*IsPersistent=*/true, Ev);
+  record(Old, LOAD_CNT, L2, /*IsPersistent=*/true, Ev);
   Old.drain(AMDGPU::LOAD_CNT, 1);
   ASSERT_EQ(Old.count(AMDGPU::LOAD_CNT), 1u);
 
   // New: same timeline, but L1 is removed without lowering the count. Count is
   // 2.
-  record(New, LOAD_CNT, L1, /*IsPersistent=*/false, Ev);
+  record(New, LOAD_CNT, L1, /*IsPersistent=*/true, Ev);
   EventTrackerCheckpoint CP =
-      record(New, LOAD_CNT, L2, /*IsPersistent=*/false, Ev);
+      record(New, LOAD_CNT, L2, /*IsPersistent=*/true, Ev);
   New.drainIf(AMDGPU::LOAD_CNT, [&](const EventTrackerRecord &R) {
     return R.getMI(/*AllowUnsafe=*/true) == &L1;
   });
@@ -1050,7 +1050,7 @@ TEST_F(AMDGPUGFX12EventTrackingTest, TryWideningCapsGrownCount) {
   EXPECT_EQ(New.count(AMDGPU::LOAD_CNT), Cap);
 
   // Recording keeps the count at the cap; a drain still lowers it.
-  record(New, LOAD_CNT, L1, /*IsPersistent=*/false, Ev);
+  record(New, LOAD_CNT, L1, /*IsPersistent=*/true, Ev);
   EXPECT_EQ(New.count(AMDGPU::LOAD_CNT), Cap);
   New.drain(AMDGPU::LOAD_CNT, 1);
   EXPECT_EQ(New.count(AMDGPU::LOAD_CNT), 1u);
@@ -1073,7 +1073,7 @@ TEST_F(AMDGPUGFX12EventTrackingTest, TryWideningNoChange) {
 
   // Fixture-owned, which also initializes Counters.
   EventTracker &Old = enterBlock(BB0);
-  record(Old, LOAD_CNT, L1, /*IsPersistent=*/false, Ev);
+  record(Old, LOAD_CNT, L1, /*IsPersistent=*/true, Ev);
 
   // Same state: nothing grew.
   {
@@ -1085,7 +1085,7 @@ TEST_F(AMDGPUGFX12EventTrackingTest, TryWideningNoChange) {
   // Count grew, but the timeline changed too.
   {
     EventTracker New = Old;
-    record(New, LOAD_CNT, L2, /*IsPersistent=*/false, Ev);
+    record(New, LOAD_CNT, L2, /*IsPersistent=*/true, Ev);
     ASSERT_GT(New.count(AMDGPU::LOAD_CNT), Old.count(AMDGPU::LOAD_CNT));
     EXPECT_EQ(New.tryWidening(Old), 0u);
     EXPECT_EQ(New.count(AMDGPU::LOAD_CNT), 2u);
@@ -1096,8 +1096,8 @@ TEST_F(AMDGPUGFX12EventTrackingTest, TryWideningNoChange) {
   {
     EventTracker Old2(Ctx, BB0, Counters);
     Old2.enterBlock({});
-    record(Old2, LOAD_CNT, L1, /*IsPersistent=*/false, Ev);
-    record(Old2, LOAD_CNT, L2, /*IsPersistent=*/false, Ev);
+    record(Old2, LOAD_CNT, L1, /*IsPersistent=*/true, Ev);
+    record(Old2, LOAD_CNT, L2, /*IsPersistent=*/true, Ev);
     Old2.drainIf(AMDGPU::LOAD_CNT, [&](const EventTrackerRecord &R) {
       return R.getMI(/*AllowUnsafe=*/true) == &L1;
     });
@@ -1133,21 +1133,21 @@ body:             |
 
   // A: L1, L2, then drain L1 away.
   EventTracker &A = enterBlock(BB0);
-  record(A, LOAD_CNT, L1, /*IsPersistent=*/false, Ev);
-  record(A, LOAD_CNT, L2, /*IsPersistent=*/false, Ev);
+  record(A, LOAD_CNT, L1, /*IsPersistent=*/true, Ev);
+  record(A, LOAD_CNT, L2, /*IsPersistent=*/true, Ev);
   A.drain(AMDGPU::LOAD_CNT, 1);
 
   // B: only L2.
   EventTracker B(Ctx, BB0, Counters);
   B.enterBlock({});
-  record(B, LOAD_CNT, L2, /*IsPersistent=*/false, Ev);
+  record(B, LOAD_CNT, L2, /*IsPersistent=*/true, Ev);
 
   EXPECT_TRUE(TrackerRecordsChecker(A, AMDGPU::LOAD_CNT)
                   .hasRecords({{AMDGPU::GLOBAL_LOAD_DWORD, 0}}));
   EXPECT_TRUE(A.isEquivalentTo(B));
 
   // Aging A's L2 record makes the trackers differ again.
-  record(A, LOAD_CNT, L1, /*IsPersistent=*/false, Ev);
+  record(A, LOAD_CNT, L1, /*IsPersistent=*/true, Ev);
   EXPECT_FALSE(A.isEquivalentTo(B));
 #if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
   A.verify();
@@ -1194,7 +1194,7 @@ TEST_F(AMDGPUGFX12EventTrackingTest, IndeterminateAndDrain) {
   EXPECT_EQ(ET.count(AMDGPU::STORE_CNT), Cap);
   EXPECT_TRUE(TrackerRecordsChecker(ET, AMDGPU::STORE_CNT).empty());
 
-  record(ET, STORE_CNT, Load, /*IsPersistent=*/false,
+  record(ET, STORE_CNT, Load, /*IsPersistent=*/true,
          SingleHWEvent::encode(HWEvents::VMEM_WRITE_ACCESS));
   EXPECT_EQ(ET.count(AMDGPU::STORE_CNT), Cap);
 
@@ -1217,9 +1217,9 @@ TEST_F(AMDGPUGFX12EventTrackingTest, PendingEventsCache) {
 
   EventTracker &ET = enterBlock(BB0);
   // STORE_CNT tracks two kinds; the MIs do not matter to the tracker.
-  record(ET, STORE_CNT, L0, /*IsPersistent=*/false,
+  record(ET, STORE_CNT, L0, /*IsPersistent=*/true,
          SingleHWEvent::encode(HWEvents::SCRATCH_WRITE_ACCESS));
-  record(ET, STORE_CNT, L1, /*IsPersistent=*/false,
+  record(ET, STORE_CNT, L1, /*IsPersistent=*/true,
          SingleHWEvent::encode(HWEvents::VMEM_WRITE_ACCESS));
   EXPECT_EQ(ET.getPendingEvents(AMDGPU::STORE_CNT),
             HWEvents::SCRATCH_WRITE_ACCESS | HWEvents::VMEM_WRITE_ACCESS);
@@ -1272,7 +1272,7 @@ TEST_F(AMDGPUGFX12EventTrackingTest, IndeterminatePropagatesThroughJoin) {
   // identical to the fresh state.
   {
     const EventTracker BOld = B;
-    record(B, STORE_CNT, BB0.front(), /*IsPersistent=*/false,
+    record(B, STORE_CNT, BB0.front(), /*IsPersistent=*/true,
            SingleHWEvent::encode(HWEvents::VMEM_WRITE_ACCESS));
     B.drainIf(AMDGPU::STORE_CNT,
               [](const EventTrackerRecord &) { return true; });
@@ -1287,7 +1287,8 @@ TEST_F(AMDGPUGFX12EventTrackingTest, IndeterminatePropagatesThroughJoin) {
 static MCRegUnit RU(unsigned N) { return static_cast<MCRegUnit>(N); }
 
 /// \returns the number of records in \p Range.
-static size_t rangeSize(iterator_range<EventTracker::TimelineIt> Range) {
+static size_t
+rangeSize(iterator_range<EventTracker::PersistentRecordIt> Range) {
   return std::distance(Range.begin(), Range.end());
 }
 
@@ -1304,9 +1305,8 @@ body:             |
 )";
 
 /// Check that the youngest record of each register unit is found through the
-/// cache, before and after drains, and that hinted timelines end at the
-/// youngest record having a hinted register unit.
-TEST_F(AMDGPUGFX12EventTrackingTest, RegUnitsYoungestAndHints) {
+/// cache, before and after drains.
+TEST_F(AMDGPUGFX12EventTrackingTest, RegUnitsYoungest) {
   ASSERT_TRUE(parseMIR(ThreeLoadsMIR));
   MachineFunction &MF = getMF("ThreeLoads");
   MachineBasicBlock &BB0 = *MF.getBlockNumbered(0);
@@ -1320,9 +1320,9 @@ TEST_F(AMDGPUGFX12EventTrackingTest, RegUnitsYoungestAndHints) {
   const MCRegUnit L0Units[] = {RU(1), RU(2)};
   const MCRegUnit L1Units[] = {RU(2), RU(3)};
   const MCRegUnit L2Units[] = {RU(4)};
-  record(ET, LOAD_CNT, L0, /*IsPersistent=*/false, Ev, L0Units);
-  record(ET, LOAD_CNT, L1, /*IsPersistent=*/false, Ev, L1Units);
-  record(ET, LOAD_CNT, L2, /*IsPersistent=*/false, Ev, L2Units);
+  record(ET, LOAD_CNT, L0, /*IsPersistent=*/true, Ev, L0Units);
+  record(ET, LOAD_CNT, L1, /*IsPersistent=*/true, Ev, L1Units);
+  record(ET, LOAD_CNT, L2, /*IsPersistent=*/true, Ev, L2Units);
 #if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
   ET.verify();
 #endif
@@ -1338,23 +1338,14 @@ TEST_F(AMDGPUGFX12EventTrackingTest, RegUnitsYoungestAndHints) {
   // present.
   EXPECT_EQ(ET.getWaitValueForYoungest(T, {RU(1), RU(4)}), 0u);
   EXPECT_EQ(ET.getWaitValueForYoungest(T, {RU(1), RU(5)}), 2u);
-  EXPECT_EQ(ET.getWaitValueForYoungest(T, {}), std::nullopt);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, ArrayRef<MCRegUnit>()), std::nullopt);
   // Register units are per counter.
   EXPECT_EQ(ET.getWaitValueForYoungest(AMDGPU::STORE_CNT, RU(1)), std::nullopt);
 
   // Records expose their register units.
-  EXPECT_EQ((*ET.getTimeline(T).begin()).getRegUnits(), ArrayRef(L0Units));
-
-  // Hinted timelines: a prefix ending at the youngest record of any hint.
-  EXPECT_EQ(rangeSize(ET.getTimeline(T)), 3u);
-  EXPECT_EQ(rangeSize(ET.getTimeline(T, {})), 3u);
-  EXPECT_EQ(rangeSize(ET.getTimeline(T, RU(1))), 1u);
-  EXPECT_EQ(rangeSize(ET.getTimeline(T, RU(2))), 2u);
-  EXPECT_EQ(rangeSize(ET.getTimeline(T, {RU(1), RU(4)})), 3u);
-  EXPECT_EQ(rangeSize(ET.getTimeline(T, {RU(1), RU(5)})), 1u);
-  // No record mentions the hint: nothing to visit.
-  EXPECT_EQ(rangeSize(ET.getTimeline(T, RU(5))), 0u);
-  EXPECT_EQ(rangeSize(ET.getTimeline(AMDGPU::STORE_CNT, RU(1))), 0u);
+  EXPECT_EQ((*ET.getPersistentRecords(T).begin()).getRegUnits(),
+            ArrayRef(L0Units));
+  EXPECT_EQ(rangeSize(ET.getPersistentRecords(T)), 3u);
 
   // Partial drain: L0 completes. Unit 1 is gone, unit 2 now points to L1.
   ET.drain(T, 2);
@@ -1365,10 +1356,9 @@ TEST_F(AMDGPUGFX12EventTrackingTest, RegUnitsYoungestAndHints) {
   EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(2)), 1u);
   EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(3)), 1u);
   EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(4)), 0u);
-  EXPECT_EQ(rangeSize(ET.getTimeline(T, RU(1))), 0u);
 
   // A new record of an existing register unit becomes its youngest.
-  record(ET, LOAD_CNT, L0, /*IsPersistent=*/false, Ev, L0Units);
+  record(ET, LOAD_CNT, L0, /*IsPersistent=*/true, Ev, L0Units);
   EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(2)), 0u);
   EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(3)), 2u);
   EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(4)), 1u);
@@ -1394,10 +1384,10 @@ TEST_F(AMDGPUGFX12EventTrackingTest, RegUnitsDrainCappedRecords) {
 
   // The oldest record has its own register unit, all the others share another
   // one.
-  record(ET, LOAD_CNT, L0, /*IsPersistent=*/false, Ev, RU(9));
+  record(ET, LOAD_CNT, L0, /*IsPersistent=*/true, Ev, RU(9));
   constexpr unsigned Extra = 3;
   for (unsigned I = 1; I < Cap + Extra; ++I)
-    record(ET, LOAD_CNT, L1, /*IsPersistent=*/false, Ev, RU(7));
+    record(ET, LOAD_CNT, L1, /*IsPersistent=*/true, Ev, RU(7));
   ASSERT_TRUE(ET.isCapped(T));
   EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(9)), Cap + Extra - 1);
   EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(7)), 0u);
@@ -1453,11 +1443,11 @@ body:             |
 
   constexpr InstCounterType T = AMDGPU::LOAD_CNT;
   const SingleHWEvent Ev = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
-  record(enterBlock(BB0), LOAD_CNT, A, /*IsPersistent=*/false, Ev, RU(1));
-  record(enterBlock(BB1), LOAD_CNT, B, /*IsPersistent=*/false, Ev, RU(2));
+  record(enterBlock(BB0), LOAD_CNT, A, /*IsPersistent=*/true, Ev, RU(1));
+  record(enterBlock(BB1), LOAD_CNT, B, /*IsPersistent=*/true, Ev, RU(2));
   EventTracker &ET2 = enterBlock(BB2);
-  record(ET2, LOAD_CNT, C, /*IsPersistent=*/false, Ev, {RU(1), RU(3)});
-  record(ET2, LOAD_CNT, D, /*IsPersistent=*/false, Ev, RU(4));
+  record(ET2, LOAD_CNT, C, /*IsPersistent=*/true, Ev, {RU(1), RU(3)});
+  record(ET2, LOAD_CNT, D, /*IsPersistent=*/true, Ev, RU(4));
 
   // bb.1: A = 1, B = 0. bb.2: A = 2, C = 1, D = 0.
   // Merged: A = 1, B = 0, C = 1, D = 0.
@@ -1469,13 +1459,6 @@ body:             |
   EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(2)), 0u);
   EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(3)), 1u);
   EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(4)), 0u);
-
-  // Unit 1 is on A and C, both with a wait value of 1: the hinted timeline
-  // stops right after them.
-  auto Hinted = ET.getTimeline(T, RU(1));
-  ASSERT_EQ(rangeSize(Hinted), 2u);
-  for (EventTrackerRecord R : Hinted)
-    EXPECT_EQ(R.getWaitValue(), 1u);
 }
 
 /// drainIf removes records from the middle of the timeline. The remaining
@@ -1497,9 +1480,9 @@ TEST_F(AMDGPUGFX12EventTrackingTest, DrainIf) {
   const MCRegUnit L0Units[] = {RU(1), RU(2)};
   const MCRegUnit L1Units[] = {RU(2), RU(3)};
   const MCRegUnit L2Units[] = {RU(4)};
-  record(ET, LOAD_CNT, L0, /*IsPersistent=*/false, Read, L0Units);
-  record(ET, LOAD_CNT, L1, /*IsPersistent=*/false, Inv, L1Units);
-  record(ET, LOAD_CNT, L2, /*IsPersistent=*/false, Read, L2Units);
+  record(ET, LOAD_CNT, L0, /*IsPersistent=*/true, Read, L0Units);
+  record(ET, LOAD_CNT, L1, /*IsPersistent=*/true, Inv, L1Units);
+  record(ET, LOAD_CNT, L2, /*IsPersistent=*/true, Read, L2Units);
   ASSERT_EQ(ET.getPendingEvents(T),
             HWEvents::VMEM_READ_ACCESS | HWEvents::VMEM_INV_ACCESS);
   ASSERT_EQ(ET.getWaitValueForYoungest(T, RU(2)), 1u);
@@ -1530,11 +1513,9 @@ TEST_F(AMDGPUGFX12EventTrackingTest, DrainIf) {
   EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(2)), 2u);
   EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(3)), std::nullopt);
   EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(4)), 0u);
-  EXPECT_EQ(rangeSize(ET.getTimeline(T, RU(3))), 0u);
-  EXPECT_EQ(rangeSize(ET.getTimeline(T, RU(2))), 1u);
 
   // New records still age the remaining ones from the unchanged clock.
-  record(ET, LOAD_CNT, L1, /*IsPersistent=*/false, Inv, L1Units);
+  record(ET, LOAD_CNT, L1, /*IsPersistent=*/true, Inv, L1Units);
   EXPECT_TRUE(TrackerRecordsChecker(ET, T).hasRecords({
       {AMDGPU::GLOBAL_LOAD_DWORD, 3},
       {AMDGPU::GLOBAL_LOAD_DWORD, 1},
@@ -1599,11 +1580,11 @@ body:             |
   const SingleHWEvent Read = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
   const SingleHWEvent Inv = SingleHWEvent::encode(HWEvents::VMEM_INV_ACCESS);
   // bb.0 and bb.1 record reads, bb.2 records invalidates.
-  record(enterBlock(BB0), LOAD_CNT, A, /*IsPersistent=*/false, Read, RU(1));
-  record(enterBlock(BB1), LOAD_CNT, B, /*IsPersistent=*/false, Read, RU(2));
+  record(enterBlock(BB0), LOAD_CNT, A, /*IsPersistent=*/true, Read, RU(1));
+  record(enterBlock(BB1), LOAD_CNT, B, /*IsPersistent=*/true, Read, RU(2));
   EventTracker &ET2 = enterBlock(BB2);
-  record(ET2, LOAD_CNT, C, /*IsPersistent=*/false, Inv, RU(3));
-  record(ET2, LOAD_CNT, D, /*IsPersistent=*/false, Inv, RU(4));
+  record(ET2, LOAD_CNT, C, /*IsPersistent=*/true, Inv, RU(3));
+  record(ET2, LOAD_CNT, D, /*IsPersistent=*/true, Inv, RU(4));
 
   // bb.1: A = 1, B = 0. bb.2: A = 2, C = 1, D = 0.
   // Merged: A = 1, C = 1, B = 0, D = 0, count = 3.
@@ -1674,14 +1655,14 @@ TEST_F(AMDGPUGFX12EventTrackingTest, SinglePredecessorJoin) {
   auto VisitBB0 = [&](bool DuplicateL0) -> EventTracker & {
     EventTracker &ET0 = enterBlock(BB0);
     record(ET0, LOAD_CNT, L0, /*IsPersistent=*/true, Read, RU(1));
-    record(ET0, LOAD_CNT, L1, /*IsPersistent=*/false, Read, {RU(2), RU(3)});
-    record(ET0, STORE_CNT, L1, /*IsPersistent=*/false, Write);
+    record(ET0, LOAD_CNT, L1, /*IsPersistent=*/true, Read, {RU(2), RU(3)});
+    record(ET0, STORE_CNT, L1, /*IsPersistent=*/true, Write);
     ET0.markIndeterminate(AMDGPU::STORE_CNT);
     ET0.drain(AMDGPU::LOAD_CNT, 1);
     record(ET0, LOAD_CNT, L0, /*IsPersistent=*/true, Read, RU(1));
     if (DuplicateL0) {
       record(ET0, LOAD_CNT, L0, /*IsPersistent=*/true, Read, RU(1));
-      EXPECT_EQ(rangeSize(ET0.getTimeline(AMDGPU::LOAD_CNT)), 3u);
+      EXPECT_EQ(rangeSize(ET0.getPersistentRecords(AMDGPU::LOAD_CNT)), 3u);
     }
     ET0.exitBlock();
     return ET0;
@@ -1712,13 +1693,13 @@ TEST_F(AMDGPUGFX12EventTrackingTest, SinglePredecessorJoin) {
   // Two records of L0 in bb.0 (as if one came over a backedge): exitBlock
   // collapses them, so the single predecessor join has nothing to collapse.
   VisitBB0(/*DuplicateL0=*/true);
-  ASSERT_EQ(rangeSize(ET0.getTimeline(AMDGPU::LOAD_CNT)), 2u);
+  ASSERT_EQ(rangeSize(ET0.getPersistentRecords(AMDGPU::LOAD_CNT)), 2u);
   EventTracker &ET1Dup = enterBlock(BB1);
   Merged.enterBlock({&ET0, &ET0});
 #if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
   ET1Dup.verify();
 #endif
-  EXPECT_EQ(rangeSize(ET1Dup.getTimeline(AMDGPU::LOAD_CNT)), 2u);
+  EXPECT_EQ(rangeSize(ET1Dup.getPersistentRecords(AMDGPU::LOAD_CNT)), 2u);
   EXPECT_TRUE(ET1Dup.isEquivalentTo(Merged));
   EXPECT_EQ(ET1Dup.getWaitValueForYoungest(AMDGPU::LOAD_CNT, RU(1)), 0u);
 }
@@ -1737,13 +1718,13 @@ TEST_F(AMDGPUGFX12EventTrackingTest, RecordAfterFullDrain) {
   const SingleHWEvent Read = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
 
   EventTracker &ET = enterBlock(BB0);
-  record(ET, T, A, /*IsPersistent=*/false, Read, RU(1));
-  record(ET, T, B, /*IsPersistent=*/false, Read, RU(2));
+  record(ET, T, A, /*IsPersistent=*/true, Read, RU(1));
+  record(ET, T, B, /*IsPersistent=*/true, Read, RU(2));
   ET.drain(T);
   EXPECT_TRUE(TrackerRecordsChecker(ET, T).unused());
 
-  record(ET, T, C, /*IsPersistent=*/false, Read, RU(3));
-  record(ET, T, A, /*IsPersistent=*/false, Read, RU(1));
+  record(ET, T, C, /*IsPersistent=*/true, Read, RU(3));
+  record(ET, T, A, /*IsPersistent=*/true, Read, RU(1));
 #if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
   ET.verify();
 #endif
@@ -1774,10 +1755,10 @@ TEST_F(AMDGPUGFX12EventTrackingTest, RecordAfterFullDrain) {
   // After a full drain, the tracker is equal to a fresh one that saw the same
   // records.
   ET.drain(T);
-  record(ET, T, B, /*IsPersistent=*/false, Read, RU(2));
+  record(ET, T, B, /*IsPersistent=*/true, Read, RU(2));
   EventTracker Fresh(Ctx, BB0, Counters);
   Fresh.enterBlock({});
-  record(Fresh, T, B, /*IsPersistent=*/false, Read, RU(2));
+  record(Fresh, T, B, /*IsPersistent=*/true, Read, RU(2));
   EXPECT_TRUE(ET.isEquivalentTo(Fresh));
 }
 
@@ -1820,8 +1801,8 @@ body:             |
 #if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
     ET.verify();
 #endif
-    record(ET, T, A, /*IsPersistent=*/false, Read, RU(1));
-    record(ET, T, B, /*IsPersistent=*/false, Read, RU(2));
+    record(ET, T, A, /*IsPersistent=*/true, Read, RU(1));
+    record(ET, T, B, /*IsPersistent=*/true, Read, RU(2));
     return ET;
   };
 
@@ -1900,12 +1881,12 @@ TEST_F(AMDGPUGFX12EventTrackingTest, CheckpointFromRecord) {
   const SingleHWEvent Read = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
 
   EventTracker &ET = enterBlock(BB0);
-  Checkpoint PA = record(ET, T, A, /*IsPersistent=*/false, Read, RU(1));
+  Checkpoint PA = record(ET, T, A, /*IsPersistent=*/true, Read, RU(1));
   EXPECT_EQ(PA.getCounter(), T);
   EXPECT_EQ(ET.getWaitValue(PA), 0u);
 
-  Checkpoint PB = record(ET, T, B, /*IsPersistent=*/false, Read, RU(2));
-  Checkpoint PC = record(ET, T, C, /*IsPersistent=*/false, Read, RU(3),
+  Checkpoint PB = record(ET, T, B, /*IsPersistent=*/true, Read, RU(2));
+  Checkpoint PC = record(ET, T, C, /*IsPersistent=*/true, Read, RU(3),
                          /*Increment=*/3);
   EXPECT_EQ(ET.getWaitValue(PA), 4u);
   EXPECT_EQ(ET.getWaitValue(PB), 3u);
@@ -1936,9 +1917,9 @@ TEST_F(AMDGPUGFX12EventTrackingTest, CheckpointDrain) {
   const SingleHWEvent Read = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
 
   EventTracker &ET = enterBlock(BB0);
-  Checkpoint PA = record(ET, T, A, /*IsPersistent=*/false, Read);
-  Checkpoint PB = record(ET, T, B, /*IsPersistent=*/false, Read);
-  Checkpoint PC = record(ET, T, C, /*IsPersistent=*/false, Read);
+  Checkpoint PA = record(ET, T, A, /*IsPersistent=*/true, Read);
+  Checkpoint PB = record(ET, T, B, /*IsPersistent=*/true, Read);
+  Checkpoint PC = record(ET, T, C, /*IsPersistent=*/true, Read);
 
   // Draining above the count kills nothing.
   ET.drain(T, 5);
@@ -1950,14 +1931,14 @@ TEST_F(AMDGPUGFX12EventTrackingTest, CheckpointDrain) {
   EXPECT_EQ(ET.getWaitValue(PC), 0u);
 
   // Other counters are unaffected.
-  Checkpoint PS = record(ET, AMDGPU::STORE_CNT, A, /*IsPersistent=*/false,
+  Checkpoint PS = record(ET, AMDGPU::STORE_CNT, A, /*IsPersistent=*/true,
                          SingleHWEvent::encode(HWEvents::VMEM_WRITE_ACCESS));
   ET.drain(T);
   EXPECT_EQ(ET.getWaitValue(PC), std::nullopt);
   EXPECT_EQ(ET.getWaitValue(PS), 0u);
 
   // A checkpoint taken after a full drain is live, older ones stay dead.
-  Checkpoint PA2 = record(ET, T, A, /*IsPersistent=*/false, Read);
+  Checkpoint PA2 = record(ET, T, A, /*IsPersistent=*/true, Read);
   EXPECT_EQ(ET.getWaitValue(PA2), 0u);
   EXPECT_EQ(ET.getWaitValue(PA), std::nullopt);
   EXPECT_TRUE(PC < PA2);
@@ -1976,8 +1957,8 @@ TEST_F(AMDGPUGFX12EventTrackingTest, CheckpointOutlivesRecord) {
   const SingleHWEvent Read = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
 
   EventTracker &ET = enterBlock(BB0);
-  Checkpoint PA = record(ET, T, A, /*IsPersistent=*/false, Read, RU(1));
-  record(ET, T, B, /*IsPersistent=*/false, Read, RU(2));
+  Checkpoint PA = record(ET, T, A, /*IsPersistent=*/true, Read, RU(1));
+  record(ET, T, B, /*IsPersistent=*/true, Read, RU(2));
   ET.drainIf(T, [&](const EventTrackerRecord &R) {
     return R.getMI(/*AllowUnsafe=*/true) == &A;
   });
@@ -2030,22 +2011,22 @@ body:             |
   constexpr InstCounterType T = AMDGPU::LOAD_CNT;
   const SingleHWEvent Read = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
 
-  Checkpoint PA0 = record(enterBlock(BB0), T, A, /*IsPersistent=*/false, Read);
+  Checkpoint PA0 = record(enterBlock(BB0), T, A, /*IsPersistent=*/true, Read);
 
   std::optional<EventTrackerRebaser> RB1;
   EventTracker &ET1 = enterBlock(BB1, &RB1);
   std::optional<Checkpoint> PA1 = RB1->translate(BB0, PA0);
   ASSERT_TRUE(PA1);
   EXPECT_EQ(ET1.getWaitValue(*PA1), 0u);
-  Checkpoint PB1 = record(ET1, T, B, /*IsPersistent=*/false, Read);
+  Checkpoint PB1 = record(ET1, T, B, /*IsPersistent=*/true, Read);
   EXPECT_EQ(ET1.getWaitValue(*PA1), 1u);
 
   std::optional<EventTrackerRebaser> RB2;
   EventTracker &ET2 = enterBlock(BB2, &RB2);
   std::optional<Checkpoint> PA2 = RB2->translate(BB0, PA0);
   ASSERT_TRUE(PA2);
-  record(ET2, T, C, /*IsPersistent=*/false, Read);
-  Checkpoint PD2 = record(ET2, T, D, /*IsPersistent=*/false, Read);
+  record(ET2, T, C, /*IsPersistent=*/true, Read);
+  Checkpoint PD2 = record(ET2, T, D, /*IsPersistent=*/true, Read);
   EXPECT_EQ(ET2.getWaitValue(*PA2), 2u);
 
   // bb.1: A = 1, B = 0. bb.2: A = 2, C = 1, D = 0.
@@ -2067,7 +2048,7 @@ body:             |
   EXPECT_TRUE(*PB3 == *PD3);
 
   // Translated checkpoints age with the merged frame.
-  record(ET3, T, A, /*IsPersistent=*/false, Read);
+  record(ET3, T, A, /*IsPersistent=*/true, Read);
   EXPECT_EQ(ET3.getWaitValue(*PA31), 2u);
   EXPECT_EQ(ET3.getWaitValue(*PB3), 1u);
 
@@ -2076,8 +2057,8 @@ body:             |
   EventTracker &ET2Drained = enterBlock(BB2, &RB2);
   PA2 = RB2->translate(BB0, PA0);
   ASSERT_TRUE(PA2);
-  record(ET2Drained, T, C, /*IsPersistent=*/false, Read);
-  PD2 = record(ET2Drained, T, D, /*IsPersistent=*/false, Read);
+  record(ET2Drained, T, C, /*IsPersistent=*/true, Read);
+  PD2 = record(ET2Drained, T, D, /*IsPersistent=*/true, Read);
   ET2Drained.drain(T, 1);
   enterBlock(BB3, &RB3);
   EXPECT_TRUE(RB3->translate(BB1, *PA1));
@@ -2120,9 +2101,9 @@ body:             |
   enterBlock(BB0);
   std::optional<EventTrackerRebaser> RB;
   EventTracker &ET = enterBlock(BB1, &RB);
-  Checkpoint PA = record(ET, T, A, /*IsPersistent=*/false, Read);
-  Checkpoint PB = record(ET, T, B, /*IsPersistent=*/false, Read);
-  Checkpoint PB2 = record(ET, T, B, /*IsPersistent=*/false, Read);
+  Checkpoint PA = record(ET, T, A, /*IsPersistent=*/true, Read);
+  Checkpoint PB = record(ET, T, B, /*IsPersistent=*/true, Read);
+  Checkpoint PB2 = record(ET, T, B, /*IsPersistent=*/true, Read);
   // Kill A: the merge rebases bb.1 on a smaller clock (live span of 2).
   ET.drain(T, 2);
 
@@ -2139,14 +2120,14 @@ body:             |
   }));
 
   // The translated checkpoints live in the new frame.
-  Checkpoint PA3 = record(ET, T, A, /*IsPersistent=*/false, Read);
+  Checkpoint PA3 = record(ET, T, A, /*IsPersistent=*/true, Read);
   EXPECT_EQ(ET.getWaitValue(*NewPB), 2u);
   EXPECT_TRUE(*NewPB < *NewPB2);
   EXPECT_TRUE(*NewPB2 < PA3);
 }
 
-
-/// exitBlock removes shadowed records, unless they are persistent.
+/// Only persistent records are visible. exitBlock may remove shadowed
+/// non-persistent records, but the youngest-record queries are unchanged.
 TEST_F(AMDGPUGFX12EventTrackingTest, ExitBlockKeepsPersistentRecords) {
   ASSERT_TRUE(parseMIR(ThreeLoadsMIR));
   MachineFunction &MF = getMF("ThreeLoads");
@@ -2163,20 +2144,24 @@ TEST_F(AMDGPUGFX12EventTrackingTest, ExitBlockKeepsPersistentRecords) {
   record(ET, T, A, /*IsPersistent=*/true, Read, RU(1));
   record(ET, T, B, /*IsPersistent=*/false, Read, RU(1));
   record(ET, T, C, /*IsPersistent=*/false, Read, RU(1));
-  ASSERT_EQ(rangeSize(ET.getTimeline(T)), 3u);
+
+  const auto Check = [&] {
+    auto LoadCnt = TrackerRecordsChecker(ET, T);
+    EXPECT_EQ(LoadCnt.getCount(), 3u);
+    EXPECT_TRUE(LoadCnt.hasRecords({{AMDGPU::GLOBAL_LOAD_DWORD, 2}}));
+    EXPECT_EQ(LoadCnt.front().MI, &A);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1)), 0u);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1), Read), 0u);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, Read), 0u);
+  };
+  Check();
 
   ET.exitBlock();
   EXPECT_FALSE(ET.isInBlock());
 #if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
   ET.verify();
 #endif
-  auto LoadCnt = TrackerRecordsChecker(ET, T);
-  EXPECT_EQ(LoadCnt.getCount(), 3u);
-  EXPECT_TRUE(LoadCnt.hasRecords({
-      {AMDGPU::GLOBAL_LOAD_DWORD, 2},
-      {AMDGPU::GLOBAL_LOAD_DWORD, 0},
-  }));
-  EXPECT_EQ((*ET.getTimeline(T).begin()).getMI(/*AllowUnsafe=*/true), &A);
+  Check();
 }
 
 /// The context computes the RecordData of each (MI, counter) once, and gives
@@ -2197,12 +2182,12 @@ TEST_F(AMDGPUGFX12EventTrackingTest, ContextUniquesRecordData) {
   const MCRegUnit Units[] = {RU(1), RU(2)};
 
   ASSERT_TRUE(Ctx.setSpec(A, AMDGPU::LOAD_CNT,
-                          {Read, /*IsPersistent=*/false, {RU(1), RU(2)}}));
+                          {Read, /*IsPersistent=*/true, {RU(1), RU(2)}}));
   const EventTrackerContext::RecordData *DA = Ctx.getOrCreate(&A, LoadIC);
   EXPECT_EQ(Ctx.NumComputed, 1u);
   EXPECT_EQ(DA->MI, &A);
   EXPECT_EQ(DA->Kind, Read);
-  EXPECT_FALSE(DA->IsPersistent);
+  EXPECT_TRUE(DA->IsPersistent);
   EXPECT_EQ(DA->Increment, 1u);
   // The register units are copied into the context.
   EXPECT_EQ(DA->RUs, ArrayRef(Units));
@@ -2226,8 +2211,9 @@ TEST_F(AMDGPUGFX12EventTrackingTest, ContextUniquesRecordData) {
   // The records of the trackers use the RecordData of the context.
   ET.record(AMDGPU::LOAD_CNT, A);
   EXPECT_EQ(Ctx.NumComputed, 3u);
-  EXPECT_EQ((*ET.getTimeline(AMDGPU::LOAD_CNT).begin()).getRegUnits().data(),
-            DA->RUs.data());
+  EXPECT_EQ(
+      (*ET.getPersistentRecords(AMDGPU::LOAD_CNT).begin()).getRegUnits().data(),
+      DA->RUs.data());
 }
 
 constexpr const char *StoreDiamondMIR = R"(
@@ -2253,41 +2239,62 @@ body:             |
 ...
 )";
 
-/// Records without register units of the same kind and wait value, from
-/// different paths, all survive compaction: which one would be kept otherwise
-/// depends on the order of records with the same wait value.
-TEST_F(AMDGPUGFX12EventTrackingTest, CompactKeepsTiedRecordsWithoutRUs) {
+/// Kind-filtered youngest queries, with and without register units, see
+/// every record (persistent or not), and are stable across a join and
+/// compaction.
+TEST_F(AMDGPUGFX12EventTrackingTest, YoungestByKind) {
   ASSERT_TRUE(parseMIR(StoreDiamondMIR));
   MachineFunction &MF = getMF("StoreDiamond");
   MachineBasicBlock &BB0 = *MF.getBlockNumbered(0);
   MachineBasicBlock &BB1 = *MF.getBlockNumbered(1);
   MachineBasicBlock &BB2 = *MF.getBlockNumbered(2);
   MachineBasicBlock &BB3 = *MF.getBlockNumbered(3);
+  MachineInstr &S0 = BB0.front();
+  MachineInstr &S1 = BB1.front();
+  MachineInstr &S2 = BB2.front();
   constexpr InstCounterType T = AMDGPU::STORE_CNT;
   const SingleHWEvent Write =
       SingleHWEvent::encode(HWEvents::VMEM_WRITE_ACCESS);
+  const SingleHWEvent Other =
+      SingleHWEvent::encode(HWEvents::SCRATCH_WRITE_ACCESS);
 
-  enterBlock(BB0);
-  record(enterBlock(BB1), T, BB1.front(), /*IsPersistent=*/false, Write);
-  record(enterBlock(BB2), T, BB2.front(), /*IsPersistent=*/false, Write);
+  // bb.0: S0 (Other, RU 1). bb.1: S1 (Write, no RU). bb.2: S2 (Write, RU 2).
+  record(enterBlock(BB0), T, S0, /*IsPersistent=*/false, Other, RU(1));
+  {
+    EventTracker &ET = enterBlock(BB1);
+    record(ET, T, S1, /*IsPersistent=*/false, Write);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, Write), 0u);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, Other), 1u);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1), Other), 1u);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1), Write), std::nullopt);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, ArrayRef<MCRegUnit>(), Write),
+              std::nullopt);
+    EXPECT_EQ(rangeSize(ET.getPersistentRecords(T)), 0u);
+  }
+  record(enterBlock(BB2), T, S2, /*IsPersistent=*/false, Write, RU(2));
 
+  // Merged: S0 = 1, S1 = 0, S2 = 0.
   EventTracker &ET = enterBlock(BB3);
-  const ExpectedRecord Expected[] = {
-      {AMDGPU::GLOBAL_STORE_DWORD, 0, &BB1},
-      {AMDGPU::GLOBAL_STORE_DWORD, 0, &BB2},
+  const auto Check = [&] {
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, Write), 0u);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, Other), 1u);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(2), Write), 0u);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(2), Other), std::nullopt);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, {RU(1), RU(2)}, Other), 1u);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, {RU(1), RU(2)}), 0u);
+    EXPECT_EQ(ET.getWaitValueForYoungest(AMDGPU::LOAD_CNT, Write),
+              std::nullopt);
   };
-  EXPECT_TRUE(TrackerRecordsChecker(ET, T).hasRecords(Expected));
-
+  Check();
   ET.exitBlock();
 #if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
   ET.verify();
 #endif
-  EXPECT_TRUE(TrackerRecordsChecker(ET, T).hasRecords(Expected));
+  Check();
 }
 
-/// A younger non-persistent record without register units shadows the older
-/// records of the same kind, which compaction removes.
-TEST_F(AMDGPUGFX12EventTrackingTest, CompactShadowsOlderRecordsWithoutRUs) {
+/// drainIf only sees persistent records, and never removes the others.
+TEST_F(AMDGPUGFX12EventTrackingTest, DrainIfSkipsNonPersistent) {
   ASSERT_TRUE(parseMIR(ThreeLoadsMIR));
   MachineFunction &MF = getMF("ThreeLoads");
   MachineBasicBlock &BB0 = *MF.getBlockNumbered(0);
@@ -2297,16 +2304,19 @@ TEST_F(AMDGPUGFX12EventTrackingTest, CompactShadowsOlderRecordsWithoutRUs) {
   const SingleHWEvent Read = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
 
   EventTracker &ET = enterBlock(BB0);
-  record(ET, T, A, /*IsPersistent=*/false, Read);
-  record(ET, T, B, /*IsPersistent=*/false, Read);
-  ET.exitBlock();
-#if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
-  ET.verify();
-#endif
-  auto LoadCnt = TrackerRecordsChecker(ET, T);
-  EXPECT_EQ(LoadCnt.getCount(), 2u);
-  EXPECT_TRUE(LoadCnt.hasRecords({{AMDGPU::GLOBAL_LOAD_DWORD, 0}}));
-  EXPECT_EQ(LoadCnt.front().MI, &B);
+  record(ET, T, A, /*IsPersistent=*/true, Read, RU(1));
+  record(ET, T, B, /*IsPersistent=*/false, Read, RU(2));
+
+  unsigned NumCalls = 0;
+  ET.drainIf(T, [&](const EventTrackerRecord &R) {
+    ++NumCalls;
+    EXPECT_TRUE(R.isPersistent());
+    return true;
+  });
+  EXPECT_EQ(NumCalls, 1u);
+  EXPECT_TRUE(TrackerRecordsChecker(ET, T).empty());
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1)), std::nullopt);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(2)), 0u);
 }
 
 } // namespace

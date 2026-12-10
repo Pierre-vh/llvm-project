@@ -68,6 +68,21 @@ static bool timelinesEqual(const CounterData &A, const CounterData &B) {
                });
 }
 
+/// \returns true if the sorted ranges \p A and \p B have a common element.
+static bool regUnitsOverlap(ArrayRef<MCRegUnit> A, ArrayRef<MCRegUnit> B) {
+  assert(is_sorted(A) && is_sorted(B));
+  const auto *I = A.begin(), *J = B.begin();
+  while (I != A.end() && J != B.end()) {
+    if (*I < *J)
+      ++I;
+    else if (*J < *I)
+      ++J;
+    else
+      return true;
+  }
+  return false;
+}
+
 static void printCounterData(raw_ostream &OS, const CounterData &CD,
                              unsigned Indent = 0) {
   assert(CD.isTracked());
@@ -402,7 +417,8 @@ void EventTracker::drainIf(
   assert(CD.isTracked());
 
   auto *RmBegin = remove_if(CD.Timeline, [&](const TimelineEntry &R) {
-    if (!Pred(EventTrackerRecord(R, CD)))
+    // Non-persistent records are not visible to clients.
+    if (!R.Data->IsPersistent || !Pred(EventTrackerRecord(R, CD)))
       return false;
     LLVM_DEBUG({
       dbgs() << "[EventTracker] DrainIf " << getInstCounterName(T)
@@ -552,42 +568,56 @@ void EventTracker::drainCappedRecords(InstCounterType T) {
   CD.eraseOldest(NumAboveCap);
 }
 
-iterator_range<EventTracker::TimelineIt>
-EventTracker::getTimeline(InstCounterType T, ArrayRef<MCRegUnit> Hints) const {
-  const auto &CD = Counters[T];
-
-  EventTrackerRecordMapper Mapper{&CD};
-  if (Hints.empty() || CD.Timeline.empty())
-    return map_range(CD.Timeline, Mapper);
-
-  // The range ends after the youngest record that has one of the hinted
-  // register units.
-  std::optional<uint32_t> EndStamp = CD.getYoungestStamp(Hints);
-
-  // No record mentions any of the hints.
-  if (!EndStamp) {
-    auto End = map_iterator(CD.Timeline.end(), Mapper);
-    return {End, End};
-  }
-
-  // Timeline is sorted by Stamp in priority, with other tie breakers, meaning
-  // it's safe to search purely with the stamp.
-  auto It = upper_bound(
-      CD.Timeline, *EndStamp,
-      [](unsigned Stamp, const TimelineEntry &R) { return Stamp < R.Stamp; });
-  return {map_iterator(CD.Timeline.begin(), Mapper), map_iterator(It, Mapper)};
+iterator_range<EventTracker::PersistentRecordIt>
+EventTracker::getPersistentRecords(InstCounterType T) const {
+  const CounterData &CD = Counters[T];
+  return make_filter_range(
+      map_range(CD.Timeline, EventTrackerRecordMapper{&CD}),
+      IsPersistentRecord());
 }
 
 std::optional<unsigned>
 EventTracker::getWaitValueForYoungest(InstCounterType T,
-                                      ArrayRef<MCRegUnit> RegUnits) const {
+                                      ArrayRef<MCRegUnit> RegUnits,
+                                      std::optional<SingleHWEvent> Kind) const {
+  assert(is_sorted(RegUnits) && "register units are not sorted");
   const CounterData &CD = Counters[T];
   if (!CD.isTracked())
     return std::nullopt;
 
-  if (std::optional<uint32_t> Stamp = CD.getYoungestStamp(RegUnits))
-    return CD.waitOf(*Stamp);
+  // The youngest record that has any of RegUnits, whatever its kind.
+  std::optional<uint32_t> EndStamp = CD.getYoungestStamp(RegUnits);
+  if (!EndStamp)
+    return std::nullopt;
+  if (!Kind)
+    return CD.waitOf(*EndStamp);
+
+  // FIXME: This is a linear scan, bounded by the youngest record that has any
+  // of RegUnits. Records are sorted by stamp first, so searching purely with
+  // the stamp is fine.
+  const auto *End = upper_bound(
+      CD.Timeline, *EndStamp,
+      [](uint32_t Stamp, const TimelineEntry &R) { return Stamp < R.Stamp; });
+  for (const TimelineEntry &R : reverse(make_range(CD.Timeline.begin(), End))) {
+    if (R.Data->Kind == *Kind && regUnitsOverlap(R.Data->RUs, RegUnits))
+      return CD.waitOf(R);
+  }
   return std::nullopt;
+}
+
+std::optional<unsigned>
+EventTracker::getWaitValueForYoungest(InstCounterType T,
+                                      SingleHWEvent Kind) const {
+  const CounterData &CD = Counters[T];
+  if (!CD.isTracked() || !CD.PendingEventsCache.contains(Kind))
+    return std::nullopt;
+
+  // FIXME: This is a linear scan.
+  for (const TimelineEntry &R : reverse(CD.Timeline)) {
+    if (R.Data->Kind == Kind)
+      return CD.waitOf(R);
+  }
+  llvm_unreachable("pending events cache is out of sync with the timeline");
 }
 
 #if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)

@@ -39,11 +39,25 @@
 /// to compute more precise waits.
 ///
 /// Scope: the tracker only answers questions of the form "what must I wait for
-/// on counter T so that register unit R, or event kind K, is safe". Anything
-/// else (memory dependencies through alias analysis, LDS DMA, flat quirks,
-/// in-order VGPR writes, ...) belongs in client helpers that iterate the
-/// timeline. Keep it that way: new kinds of state should not be added here
-/// unless they are needed to answer such questions efficiently.
+/// on counter T so that register unit R, or event kind K, is safe" (see
+/// \ref EventTracker::getWaitValueForYoungest). Anything else (memory
+/// dependencies through alias analysis, LDS DMA, flat quirks, in-order VGPR
+/// writes, ...) belongs in client helpers built on top of these queries, or
+/// that iterate the persistent records (see
+/// \ref EventTracker::getPersistentRecords). Keep it that way: new kinds of
+/// state should not be added here unless they are needed to answer such
+/// questions efficiently.
+///
+/// Non-persistent records are never visible to clients: they may be shadowed
+/// by younger records and removed (see \ref EventTracker::exitBlock), so
+/// their identity is meaningless. Only their kind and register units matter,
+/// and those are only observable through
+/// \ref EventTracker::getWaitValueForYoungest.
+/// This is a deliberate choice, not a limitation of the tracker itself.
+/// To keep the dataflow lattice reasonably bounded, we cannot track a
+/// potentially infinite amount of instructions. Thus, common queries are
+/// reduced to a simple map lookup, but we still allow clients to opt into
+/// tracking specific instructions as needed.
 ///
 /// TODO For Long Term:
 ///   - Fix the `Counter` array, it's really not ideal. Find a cleaner way to
@@ -64,14 +78,6 @@
 ///   - Improve API a bit:
 ///     - \ref EventTrackerContext:
 ///       - Make it hold the InstCounterInfo?
-///       - Add query to get wait for last (RU, Kind) (or fold into current
-///       query)
-///       - Add timeline iterator to iterate most recent records that touch
-///        a RU and/or a Kind; allows looking at divergent code.
-
-/// Then one of:
-///     - Make timeline iteration only look at persistent insts
-///       (maybe part of a "policy" thing).
 ///     - Shift to fully keyed tracker, so that the Kind/RU are just part of a
 ///       payload of keys on each record. Leans things out a bit I think, but
 ///       slightly more complex. Check state of code once all previous fixes are
@@ -344,9 +350,17 @@ class EventTracker {
     }
   };
 
-public:
+  struct IsPersistentRecord {
+    bool operator()(const EventTrackerRecord &R) const {
+      return R.isPersistent();
+    }
+  };
+
   using TimelineIt = mapped_iterator<CounterData::TimelineTy::const_iterator,
                                      EventTrackerRecordMapper>;
+
+public:
+  using PersistentRecordIt = filter_iterator<TimelineIt, IsPersistentRecord>;
 
   /// \p Ctx provides the \ref EventTrackerContext::RecordData of the
   /// records. It must outlive the tracker, and be shared by all trackers that
@@ -427,9 +441,10 @@ public:
   /// \pre This tracker is in a block (asserted).
   void drain(InstCounterType T, unsigned N = 0);
 
-  /// Removes every record of \p T matching \p Pred, wherever it is in the
-  /// timeline. Wait values of the remaining records, \ref count and the clock
-  /// are unchanged.
+  /// Removes every persistent record of \p T matching \p Pred, wherever it is
+  /// in the timeline. \p Pred is only called on persistent records:
+  /// non-persistent records are never removed. Wait values of the remaining
+  /// records, \ref count and the clock are unchanged.
   ///
   /// This is sound because wait values are derived from the clock (see the
   /// file header): removing a record never changes the wait values of the
@@ -475,27 +490,41 @@ public:
   /// \pre This tracker is in a block (asserted).
   void drainCappedRecords(InstCounterType T);
 
-  /// \returns the current timeline for \p T, which contains all known in-flight
-  /// (not drained) records. The timeline is always sorted by descending
-  /// wait value (oldest first).
+  /// \returns the persistent records of \p T that are in flight (not
+  /// drained), sorted by descending wait value (oldest first).
+  /// Non-persistent records are never visible: use
+  /// \ref getWaitValueForYoungest to query them.
   /// The returned iterators are invalidated whenever the timeline changes (e.g.
   /// \ref record, \ref drain, \ref enterBlock, \ref exitBlock).
-  ///
-  /// If \p Hints is not empty, the returned range is narrowed down to a
-  /// prefix of the timeline that contains all records which have one or more
-  /// of the register units in \p Hints. It may also contain records that have
-  /// none of them, and is empty if no record has any of them.
-  iterator_range<TimelineIt> getTimeline(InstCounterType T,
-                                         ArrayRef<MCRegUnit> Hints = {}) const;
+  iterator_range<PersistentRecordIt>
+  getPersistentRecords(InstCounterType T) const;
 
   /// \returns the largest wait value N such that waiting for the counter \p T
   /// to reach N or lower guarantees that the youngest record having any of
-  /// \p RegUnits has completed (i.e. the minimum wait value of these records),
-  /// or std::nullopt if no record has any of \p RegUnits.
+  /// \p RegUnits (and of kind \p Kind, if set) has completed (i.e. the minimum
+  /// wait value of these records), or std::nullopt if no record matches.
+  /// An empty \p RegUnits matches no record.
   /// Conservative across merged paths.
-  std::optional<unsigned>
-  getWaitValueForYoungest(InstCounterType T,
-                          ArrayRef<MCRegUnit> RegUnits) const;
+  ///
+  /// This considers every record, persistent or not. It is stable under
+  /// compaction (see \ref exitBlock): the youngest record of each (RU, kind)
+  /// pair is never removed.
+  ///
+  /// \pre \p RegUnits is sorted.
+  std::optional<unsigned> getWaitValueForYoungest(
+      InstCounterType T, ArrayRef<MCRegUnit> RegUnits,
+      std::optional<SingleHWEvent> Kind = std::nullopt) const;
+
+  /// \returns the largest wait value N such that waiting for the counter \p T
+  /// to reach N or lower guarantees that the youngest record of kind \p Kind
+  /// has completed, or std::nullopt if no record has that kind.
+  /// Conservative across merged paths.
+  ///
+  /// This considers every record, with or without register units, persistent
+  /// or not. It is stable under compaction (see \ref exitBlock): the youngest
+  /// record of each kind is never removed.
+  std::optional<unsigned> getWaitValueForYoungest(InstCounterType T,
+                                                  SingleHWEvent Kind) const;
 
   /// \returns true if \p Other tracks the same state: for every counter, the
   /// same count and the same timeline (records compared by MI, kind and wait

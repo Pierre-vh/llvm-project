@@ -277,14 +277,22 @@ private:
   /// Sets \p W[T] to 0 if anything is pending on \p T.
   void waitForAll(Waitcnt &W, const State &S, InstCounterType T);
 
-  /// Adds to \p W the wait on \p T for the youngest record matching \p Pred.
-  /// If \p Hints is not empty, only the records visited by
-  /// \ref EventTracker::getTimeline with these hints are checked: \p Pred
-  /// must imply that the record has one of the register units in \p Hints.
-  void
-  waitForMatchingRecords(Waitcnt &W, const State &S, InstCounterType T,
-                         function_ref<bool(const EventTrackerRecord &)> Pred,
-                         ArrayRef<MCRegUnit> Hints = {}) const;
+  /// Adds to \p W the wait on \p T for the youngest persistent record
+  /// matching \p Pred (see \ref EventTracker::getPersistentRecords).
+  void waitForMatchingRecords(
+      Waitcnt &W, const State &S, InstCounterType T,
+      function_ref<bool(const EventTrackerRecord &)> Pred) const;
+
+  /// Adds to \p W the wait on \p T for the youngest record matching \p Args,
+  /// if any. \p Args are forwarded after \p T to
+  /// \ref EventTracker::getWaitValueForYoungest.
+  template <typename... QueryArgs>
+  void waitForYoungest(Waitcnt &W, const State &S, InstCounterType T,
+                       QueryArgs &&...Args) const {
+    if (std::optional<unsigned> WaitValue =
+            S.ET.getWaitValueForYoungest(T, std::forward<QueryArgs>(Args)...))
+      W.add(T, waitFor(S, T, *WaitValue));
+  }
 
   /// \returns true if, given \p S, a waitcnt N for \p T will have to become a
   /// conservative waitcnt 0 instead.
@@ -469,29 +477,26 @@ AMDGPUNewInsertWaitcnts::shouldFlushPreheader(const State &S,
   if (!VmCandidate && !L->DSFlushCandidate)
     return F;
 
-  // Vector units used in the loop with a VMEM load pending at the end of the
-  // preheader.
-  // NOTE: This is a bit ugly (nested loop) but is not on the hot path.
-  SmallDenseSet<MCRegUnit, 8> VMemLoadedUnits;
-  for (InstCounterType T : {LOAD_CNT, SAMPLE_CNT, BVH_CNT}) {
-    for (const EventTrackerRecord &R : S.ET.getTimeline(T)) {
-      for (MCRegUnit RU : R.getRegUnits()) {
-        if (L->UsedVectorUnits.contains(RU))
-          VMemLoadedUnits.insert(RU);
-      }
-    }
+  // Look for vector units used in the loop with a VMEM load or a DS access
+  // pending at the end of the preheader. A unit with both a VMEM load and a DS
+  // access pending (e.g. FLAT, which records on both counters) counts as VMEM
+  // only, as in SIW.
+  const auto IsPending = [&](InstCounterType T, MCRegUnit RU) {
+    /// FIXME: Add a `contains` or similar check so we can just check if any of
+    /// these RUs are in use.
+    return S.ET.getWaitValueForYoungest(T, RU).has_value();
+  };
+  bool HasVMemLoadedUnit = false;
+  bool HasDSAccessedUnit = false;
+  for (MCRegUnit RU : L->UsedVectorUnits) {
+    if (IsPending(LOAD_CNT, RU) || IsPending(SAMPLE_CNT, RU) ||
+        IsPending(BVH_CNT, RU))
+      HasVMemLoadedUnit = true;
+    else if (IsPending(DS_CNT, RU))
+      HasDSAccessedUnit = true;
   }
-  F.VmCnt = VmCandidate && !VMemLoadedUnits.empty();
-
-  // A unit with both a VMEM load and a DS access pending (e.g. FLAT, which
-  // records on both counters) counts as VMEM only, as in SIW.
-  F.DsCnt = L->DSFlushCandidate &&
-            any_of(S.ET.getTimeline(DS_CNT), [&](const EventTrackerRecord &R) {
-              return any_of(R.getRegUnits(), [&](MCRegUnit RU) {
-                return L->UsedVectorUnits.contains(RU) &&
-                       !VMemLoadedUnits.contains(RU);
-              });
-            });
+  F.VmCnt = VmCandidate && HasVMemLoadedUnit;
+  F.DsCnt = L->DSFlushCandidate && HasDSAccessedUnit;
   return F;
 }
 
@@ -562,7 +567,7 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsBefore(const State &S,
     // LDS DMA writes are persistent (see
     // WaitcntEventTrackerContext::recordNeedsIdentity).
     waitForMatchingRecords(Rest, S, LOAD_CNT, [&](const auto &R) {
-      return R.isPersistent() && TII.isNonAsyncLdsDmaWrite(*R.getMI());
+      return TII.isNonAsyncLdsDmaWrite(*R.getMI());
     });
   }
 
@@ -580,8 +585,7 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsBefore(const State &S,
 Waitcnt AMDGPUNewInsertWaitcnts::getAsyncMarkWait(const State &S, unsigned N,
                                                   unsigned &NumConsumed) const {
   // Marks are consumed from the front.
-  const ArrayRef<AsyncMark> Marks =
-      S.Async.getMarks().drop_front(NumConsumed);
+  const ArrayRef<AsyncMark> Marks = S.Async.getMarks().drop_front(NumConsumed);
 
   // Older marks may have been dropped at a join: make sure that a wait is
   // still generated (SIW:1382-1389).
@@ -709,15 +713,8 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsRequiredBy(const State &S,
     if (S.ET.getPendingEvents(SmemT).contains(HWEvents::SMEM_ACCESS)) {
       SmallVector<MCRegUnit, 8> CallUnits;
       getCallAddrRegUnits(TII, TRI, MI, CallUnits);
-      // We need to find a record with some RU + Kind combination, so a timeline
-      // iteration is needed.
-      auto Pred = [&](const EventTrackerRecord &R) {
-        return HWEvents(R.getKind()) == HWEvents::SMEM_ACCESS &&
-               regUnitsOverlap(R.getRegUnits(), CallUnits);
-      };
-      // Empty hints would scan the whole timeline.
-      if (!CallUnits.empty())
-        waitForMatchingRecords(W, S, SmemT, Pred, CallUnits);
+      waitForYoungest(W, S, SmemT, CallUnits,
+                      SingleHWEvent::encode(HWEvents::SMEM_ACCESS));
     }
     return W;
   }
@@ -728,7 +725,7 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsRequiredBy(const State &S,
 
   for (const AMDGPUInstCounter &IC : InstCounters) {
     const InstCounterType T = IC.getType();
-    if (!CheckOperands || S.ET.getTimeline(T).empty())
+    if (!CheckOperands || S.ET.getPendingEvents(T).none())
       continue;
 
     // Everything that doesn't depend on the record is computed once here, and
@@ -770,11 +767,7 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsRequiredBy(const State &S,
   // is on EXP_CNT).
   if (TII.isAlwaysGDS(MI.getOpcode()) &&
       S.ET.getPendingEvents(DS_CNT).contains(HWEvents::GDS_ACCESS)) {
-    // [TL iteration] Kind-only predicate.
-    auto Pred = [&](const EventTrackerRecord &R) {
-      return HWEvents(R.getKind()) == HWEvents::GDS_ACCESS;
-    };
-    waitForMatchingRecords(W, S, DS_CNT, Pred);
+    waitForYoungest(W, S, DS_CNT, SingleHWEvent::encode(HWEvents::GDS_ACCESS));
   }
 
   // VCCZ bug: a VCCZ-reading branch needs to wait for pending SMEM.
@@ -834,66 +827,39 @@ void AMDGPUNewInsertWaitcnts::addDependencyWaits(
     Waitcnt &W, const State &S, const DependencyQuery &Q,
     const MachineInstr &MI, const AMDGPUInstCounter &IC) const {
   const InstCounterType T = IC.getType();
-#ifdef EXPENSIVE_CHECKS
-  const unsigned InitialWait = W.get(T);
-#endif
-  const bool CheckLDSDirOnly =
-      !Q.LDSDirOnlyUnits.empty() &&
-      S.ET.getPendingEvents(T).contains(HWEvents::EXP_LDS_ACCESS);
+  const HWEvents Pending = S.ET.getPendingEvents(T);
 
-  const auto IsNotInOrderWrite = [&](const EventTrackerRecord &R) {
-    return regUnitsOverlap(R.getRegUnits(), Q.UnlessInOrderWriteUnits) &&
-           !isInOrderVGPRWrite(ST, MI, R.getKind());
-  };
-  const auto IsLDSDirWrite = [&](const EventTrackerRecord &R) {
-    return HWEvents(R.getKind()) == HWEvents::EXP_LDS_ACCESS &&
-           regUnitsOverlap(R.getRegUnits(), Q.LDSDirOnlyUnits);
-  };
-  // Only LDS DMA writes and SMEM loads can be memory dependencies, and they are
-  // persistent (see WaitcntEventTrackerContext::recordNeedsIdentity).
-  const auto IsMemDep = [&](const EventTrackerRecord &R) {
-    return R.isPersistent() && hasMemDependencyOn(Q, MI, *R.getMI());
-  };
-
-  // Each step below only tightens W[T], and waitForMatchingRecords stops at
-  // the first record that can't tighten it anymore, so the cheap steps go
-  // first.
+  // Each step below only tightens W[T], so the cheap steps go first.
 
   // This is the fastest query as it uses the tracker's cache.
-  if (std::optional<unsigned> Wait =
-          S.ET.getWaitValueForYoungest(T, Q.AlwaysUnits))
-    W.add(T, waitFor(S, T, *Wait));
+  waitForYoungest(W, S, T, Q.AlwaysUnits);
 
-  // Whether the writes are in order depends on the record, so a hinted timeline
-  // iteration is needed.
+  // Whether the writes are in order depends on the kind of the record: query
+  // each kind that is not in order with MI.
   if (!Q.UnlessInOrderWriteUnits.empty()) {
-    waitForMatchingRecords(W, S, T, IsNotInOrderWrite,
-                           Q.UnlessInOrderWriteUnits);
+    for (HWEvents Kind : Pending) {
+      if (isInOrderVGPRWrite(ST, MI, Kind))
+        continue;
+      waitForYoungest(W, S, T, Q.UnlessInOrderWriteUnits,
+                      SingleHWEvent::encode(Kind));
+    }
   }
 
-  // Only EXP_LDS_ACCESS records conflict, so a hinted timeline iteration is
-  // needed.
-  if (CheckLDSDirOnly) {
-    waitForMatchingRecords(W, S, T, IsLDSDirWrite, Q.LDSDirOnlyUnits);
+  // Only EXP_LDS_ACCESS records conflict.
+  if (!Q.LDSDirOnlyUnits.empty() &&
+      Pending.contains(HWEvents::EXP_LDS_ACCESS)) {
+    waitForYoungest(W, S, T, Q.LDSDirOnlyUnits,
+                    SingleHWEvent::encode(HWEvents::EXP_LDS_ACCESS));
   }
 
-  // Memory dependencies demand iteration as well.
-  if (Q.hasMemChecks())
-    waitForMatchingRecords(W, S, T, IsMemDep);
-
-#ifdef EXPENSIVE_CHECKS
-  // The cache lookup and the hinted timelines must find the same youngest
-  // record as a full scan of the timeline.
-  Waitcnt Expected;
-  Expected.set(T, InitialWait);
-  waitForMatchingRecords(Expected, S, T, [&](const EventTrackerRecord &R) {
-    return regUnitsOverlap(R.getRegUnits(), Q.AlwaysUnits) ||
-           IsNotInOrderWrite(R) || (CheckLDSDirOnly && IsLDSDirWrite(R)) ||
-           IsMemDep(R);
-  });
-  assert(Expected.get(T) == W.get(T) &&
-         "cache-based dependency waits differ from a full timeline scan");
-#endif
+  // Only LDS DMA writes and SMEM loads can be memory dependencies, and they are
+  // persistent (see WaitcntEventTrackerContext::recordNeedsIdentity), so their
+  // records can be iterated.
+  if (Q.hasMemChecks()) {
+    waitForMatchingRecords(W, S, T, [&](const EventTrackerRecord &R) {
+      return hasMemDependencyOn(Q, MI, *R.getMI());
+    });
+  }
 }
 
 bool AMDGPUNewInsertWaitcnts::hasMemDependencyOn(const DependencyQuery &Q,
@@ -1082,6 +1048,8 @@ void AMDGPUNewInsertWaitcnts::clearBarrierSCCWrites(State &S,
   // Deviation from the old pass: it only tracks the last SCC write. Here, every
   // matching SCC write is removed.
   const int64_t BarrierId = MI.getOperand(0).getImm();
+  // Barrier signals that write SCC are persistent (see
+  // WaitcntEventTrackerContext::recordNeedsIdentity), so drainIf sees them.
   S.ET.drainIf(KM_CNT, [&](const EventTrackerRecord &R) {
     if (HWEvents(R.getKind()) != HWEvents::SCC_WRITE)
       return false;
@@ -1097,7 +1065,7 @@ void AMDGPUNewInsertWaitcnts::clearBarrierSCCWrites(State &S,
   // WaitcntEventTrackerContext::recordNeedsIdentity), and an older record of
   // any other kind is only compacted away while a younger one of the same kind
   // remains.
-  if (S.ET.getTimeline(KM_CNT).empty() && !S.ET.isIndeterminate(KM_CNT))
+  if (!S.ET.hasPending(KM_CNT))
     S.ET.drain(KM_CNT, 0);
 }
 
@@ -1241,8 +1209,7 @@ void AMDGPUNewInsertWaitcnts::waitForAll(Waitcnt &W, const State &S,
 
 void AMDGPUNewInsertWaitcnts::waitForMatchingRecords(
     Waitcnt &W, const State &S, InstCounterType T,
-    function_ref<bool(const EventTrackerRecord &)> Pred,
-    ArrayRef<MCRegUnit> Hints) const {
+    function_ref<bool(const EventTrackerRecord &)> Pred) const {
   const unsigned CurWait = W.get(T);
   if (CurWait == 0)
     return; // nothing we do here can tighten the wait.
@@ -1251,7 +1218,7 @@ void AMDGPUNewInsertWaitcnts::waitForMatchingRecords(
   // visits the youngest records first. The first match has the minimum wait
   // value, i.e. the strongest wait any match would need: stop there.
   const bool WillNeedWaitZero = willNeedWaitZero(S, T);
-  for (const EventTrackerRecord &R : reverse(S.ET.getTimeline(T, Hints))) {
+  for (const EventTrackerRecord &R : reverse(S.ET.getPersistentRecords(T))) {
     // Stop the visit if nothing we do here can tighten the wait.
     if (R.getWaitValue() >= CurWait && !WillNeedWaitZero)
       return;
