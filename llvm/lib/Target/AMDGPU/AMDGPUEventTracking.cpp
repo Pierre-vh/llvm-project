@@ -473,6 +473,8 @@ void EventTracker::compact() {
     // also makes the result independent of the order of records with the same
     // stamp.
     SmallPtrSet<const EventTrackerContext::RecordData *, 16> SeenData;
+    // Avoids repeated growth of the set on long timelines.
+    SeenData.reserve(CD.Timeline.size());
     // Stamp of the youngest non-persistent record of each kind and of each
     // (RU, Kind) pair seen so far.
     SmallDenseMap<SingleHWEvent::value_type, uint32_t, 8> YoungestOfKind;
