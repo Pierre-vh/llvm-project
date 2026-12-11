@@ -77,7 +77,6 @@ static void printEntry(raw_ostream &OS, const TimelineEntry &R,
 
 static void printCounterData(raw_ostream &OS, const CounterData &CD,
                              unsigned Indent = 0) {
-  assert(CD.isTracked());
   OS.indent(Indent) << CD.IC->getName() << " (Count=" << CD.Count
                     << ", Timeline=" << CD.Timeline.size()
                     << ", Indeterminate=" << CD.IsIndeterminate << ")\n";
@@ -225,10 +224,7 @@ EventTrackerContext::getOrCreate(MachineInstr *MI,
 EventTracker::EventTracker(EventTrackerContext &Ctx,
                            const MachineBasicBlock &MBB,
                            ArrayRef<AMDGPUInstCounter> CounterInfos)
-    : Ctx(&Ctx), MBB(&MBB) {
-  /// TODO: Should be more compact; use the size of CounterInfos instead.
-  /// All addressing of the Counters array needs to change.
-  Counters.resize(NUM_INST_CNTS);
+    : Ctx(&Ctx), MBB(&MBB), Counters(CounterInfos) {
   for (const AMDGPUInstCounter &IC : CounterInfos)
     Counters[IC.getType()].IC = &IC;
 }
@@ -270,7 +266,6 @@ EventTrackerCheckpoint EventTracker::record(InstCounterType T,
                                             MachineInstr &MI) {
   assert(InBlock && "mutating a tracker outside of a block");
   CounterData &CD = Counters[T];
-  assert(CD.isTracked() && "recording on an untracked counter");
   const EventTrackerContext::RecordData *Data = Ctx->getOrCreate(&MI, *CD.IC);
   const unsigned Increment = Data->Increment;
   LLVM_DEBUG(dbgs() << "[EventTracker] Recording " << Data->Kind << " on "
@@ -319,14 +314,13 @@ EventTrackerCheckpoint EventTracker::record(InstCounterType T,
 std::optional<unsigned>
 EventTracker::getWaitValue(EventTrackerCheckpoint CP) const {
   const CounterData &CD = Counters[CP.T];
-  assert(CD.isTracked());
   if (!CD.isLive(CP.Stamp))
     return std::nullopt;
   return CD.waitOf(CP.Stamp);
 }
 
 bool EventTracker::widenCount(CounterData &CD) {
-  if (!CD.isTracked() || !CD.IC->getLimit())
+  if (!CD.IC->getLimit())
     return false;
   LLVM_DEBUG(dbgs() << "[EventTracker] Widening " << CD.IC->getName() << "\n");
   CD.Count = CD.IC->getLimit();
@@ -351,8 +345,6 @@ unsigned EventTracker::tryWidening(const EventTracker &Old) {
   unsigned NumWidened = 0;
   for (const auto &[CD, OldCD] : zip_equal(Counters, Old.Counters)) {
     assert(CD.IC == OldCD.IC && "widening trackers with different counters");
-    if (!CD.isTracked())
-      continue;
     // Only the count grew: widen it to the cap.
     if (OldCD.Count < CD.Count && timelinesEqual(CD, OldCD)) {
       if (widenCount(CD))
@@ -370,7 +362,6 @@ unsigned EventTracker::tryWidening(const EventTracker &Old) {
 void EventTracker::drain(InstCounterType T, unsigned N) {
   assert(InBlock && "mutating a tracker outside of a block");
   CounterData &CD = Counters[T];
-  assert(CD.isTracked());
   LLVM_DEBUG(dbgs() << "[EventTracker] Drain " << getInstCounterName(T)
                     << " at " << N << '\n');
 
@@ -425,7 +416,6 @@ void EventTracker::drainIf(InstCounterType T,
                            function_ref<bool(const RecordData &)> Pred) {
   assert(InBlock && "mutating a tracker outside of a block");
   CounterData &CD = Counters[T];
-  assert(CD.isTracked());
 
   auto *RmBegin = remove_if(CD.Timeline, [&](const TimelineEntry &R) {
     // Non-persistent records are not visible to clients.
@@ -460,7 +450,8 @@ void EventTracker::drainIf(InstCounterType T,
 
 void EventTracker::compact() {
   for (CounterData &CD : Counters) {
-    if (!CD.isTracked())
+    // A single record is never shadowed.
+    if (CD.Timeline.size() <= 1)
       continue;
 
     // After compaction, we only want to keep the youngest record of each
@@ -523,7 +514,6 @@ void EventTracker::compact() {
 void EventTracker::markIndeterminate(InstCounterType T) {
   assert(InBlock && "mutating a tracker outside of a block");
   CounterData &CD = Counters[T];
-  assert(CD.isTracked());
 
   LLVM_DEBUG(dbgs() << "[EventTracker] Marking as indeterminate: "
                     << CD.IC->getName() << "\n");
@@ -532,7 +522,8 @@ void EventTracker::markIndeterminate(InstCounterType T) {
 }
 
 bool EventTracker::isIndeterminate(InstCounterType T) const {
-  return Counters[T].IsIndeterminate;
+  const CounterData *CD = Counters.getOrNull(T);
+  return CD && CD->IsIndeterminate;
 }
 
 bool EventTracker::isEquivalentTo(const EventTracker &Other) const {
@@ -552,24 +543,24 @@ bool EventTracker::isEquivalentTo(const EventTracker &Other) const {
 }
 
 unsigned EventTracker::count(InstCounterType T) const {
-  return Counters[T].Count;
+  const CounterData *CD = Counters.getOrNull(T);
+  return CD ? CD->Count : 0;
 }
 
 HWEvents EventTracker::getPendingEvents(InstCounterType T) const {
-  return Counters[T].Cache.PendingEvents;
+  const CounterData *CD = Counters.getOrNull(T);
+  return CD ? CD->Cache.PendingEvents : HWEvents();
 }
 
 bool EventTracker::empty() const {
   return all_of(Counters, [](const CounterData &CD) {
-    return !CD.isTracked() ||
-           (CD.Timeline.empty() && CD.Count == 0 && !CD.IsIndeterminate);
+    return CD.Timeline.empty() && CD.Count == 0 && !CD.IsIndeterminate;
   });
 }
 
 void EventTracker::drainCappedRecords(InstCounterType T) {
   assert(InBlock && "mutating a tracker outside of a block");
   CounterData &CD = Counters[T];
-  assert(CD.isTracked());
 
   if (!isCapped(CD))
     return;
@@ -591,11 +582,13 @@ void EventTracker::drainCappedRecords(InstCounterType T) {
 bool EventTracker::findPersistentRecord(
     InstCounterType T,
     function_ref<bool(const RecordData &, uint32_t WaitValue)> Fn) const {
-  const CounterData &CD = Counters[T];
+  const CounterData *CD = Counters.getOrNull(T);
+  if (!CD)
+    return false;
   // The timeline is sorted by descending wait value: walk it in reverse to
   // visit the youngest records first.
-  for (const TimelineEntry &R : reverse(CD.Timeline)) {
-    if (R.Data->IsPersistent && Fn(*R.Data, CD.waitOf(R)))
+  for (const TimelineEntry &R : reverse(CD->Timeline)) {
+    if (R.Data->IsPersistent && Fn(*R.Data, CD->waitOf(R)))
       return true;
   }
   return false;
@@ -605,9 +598,10 @@ std::optional<unsigned>
 EventTracker::getWaitValueForYoungest(InstCounterType T,
                                       ArrayRef<MCRegUnit> RegUnits,
                                       std::optional<SingleHWEvent> Kind) const {
-  const CounterData &CD = Counters[T];
-  if (!CD.isTracked())
+  const CounterData *CDPtr = Counters.getOrNull(T);
+  if (!CDPtr)
     return std::nullopt;
+  const CounterData &CD = *CDPtr;
   // Fast path, also guarantees that Kind is an event of the counter.
   if (Kind && !CD.Cache.PendingEvents.contains(*Kind))
     return std::nullopt;
@@ -633,9 +627,6 @@ void EventTracker::verify() const {
     llvm_unreachable("EventTracker has no MBB!");
 
   for (const CounterData &C : Counters) {
-    if (!C.isTracked())
-      continue;
-
     const auto OnError = [&]() {
       dbgs() << "EventTracker verification error\n";
       printCounterData(dbgs(), C);
@@ -728,7 +719,7 @@ void EventTracker::print(raw_ostream &OS, bool IgnoreEmpty,
 
   OS << '\n';
   for (const CounterData &C : Counters) {
-    if (!C.isTracked() || (IgnoreEmpty && C.Count == 0))
+    if (IgnoreEmpty && C.Count == 0)
       continue;
     printCounterData(OS, C, Indent + 2);
   }
@@ -743,7 +734,6 @@ LLVM_DUMP_METHOD void EventTracker::dump() const {
 #endif
 
 bool EventTracker::isCapped(const CounterData &CD) const {
-  assert(CD.isTracked());
   // A limit of 0 happens with an unknown CPU, handle that gracefully.
   if (!CD.IC->getLimit())
     return false;
@@ -814,13 +804,7 @@ void EventTracker::recordIncomings(ArrayRef<const EventTracker *> Preds) {
     }
   });
 
-  // Iterate over all counters that are available to us.
   for (CounterData &OldCData : Counters) {
-    if (!OldCData.isTracked()) {
-      // FIXME: We should assert that the Preds also don't track this counter.
-      continue;
-    }
-
     const InstCounterType T = OldCData.IC->getType();
 
     // Fast path: with a single predecessor, the merged state is the state of
@@ -864,14 +848,14 @@ EventTrackerRebaser::EventTrackerRebaser(ArrayRef<const EventTracker *> Preds) {
   for (const EventTracker *Pred : Sorted) {
     PredFrame &Frame = PredFrames.emplace_back();
     Frame.MBBNumber = Pred->MBB->getNumber();
-    for (auto [Entry, CD] : zip_equal(Frame.Counters, Pred->Counters))
-      Entry = {CD.Clock, CD.Watermark};
+    for (const CounterData &CD : Pred->Counters)
+      Frame.Counters[CD.IC->getType()] = {CD.Clock, CD.Watermark};
   }
 }
 
 void EventTrackerRebaser::setNewClocks(const EventTracker &ET) {
-  for (auto [NewClock, CD] : zip_equal(NewClocks, ET.Counters))
-    NewClock = CD.Clock;
+  for (const CounterData &CD : ET.Counters)
+    NewClocks[CD.IC->getType()] = CD.Clock;
 }
 
 std::optional<EventTrackerCheckpoint>

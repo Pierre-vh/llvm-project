@@ -29,10 +29,6 @@ bool isExpertSchedulingMode(const GCNSubtarget &ST, const Function &F) {
                     .getValueAsBool());
 }
 
-iota_range<InstCounterType> inst_counter_types(InstCounterType MaxCounter) {
-  return enum_seq(LOAD_CNT, MaxCounter);
-}
-
 StringLiteral getInstCounterName(InstCounterType T) {
   switch (T) {
   case LOAD_CNT:

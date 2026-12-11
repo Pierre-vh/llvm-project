@@ -52,12 +52,6 @@ enum InstCounterType {
 
 StringLiteral getInstCounterName(InstCounterType T);
 
-// Return an iterator over all counters between LOAD_CNT (the first counter)
-// and \c MaxCounter (exclusive, default value yields an enumeration over
-// all counters).
-iota_range<InstCounterType>
-inst_counter_types(InstCounterType MaxCounter = NUM_INST_CNTS);
-
 /// Represents the hardware counter limits for different wait count types.
 struct HardwareLimits {
   unsigned LoadcntMax; // Corresponds to Vmcnt prior to gfx12.
@@ -88,6 +82,15 @@ template <> struct enum_iteration_traits<AMDGPU::InstCounterType> {
 };
 
 namespace AMDGPU {
+
+// Return an iterator over all counters between LOAD_CNT (the first counter)
+// and \c MaxCounter (exclusive, default value yields an enumeration over
+// all counters). Defined here so that loops over it can be unrolled and
+// vectorized.
+inline iota_range<InstCounterType>
+inst_counter_types(InstCounterType MaxCounter = NUM_INST_CNTS) {
+  return enum_seq(LOAD_CNT, MaxCounter);
+}
 
 /// Represents the counter values to wait for in an s_waitcnt instruction.
 ///
@@ -296,6 +299,57 @@ const AMDGPUInstCounter &getCounter(InstCounterType T,
 /// nullptr no counter tracks it.
 const AMDGPUInstCounter*
 getCounterForEvent(HWEvents Event, ArrayRef<AMDGPUInstCounter> Counters);
+
+/// Map from the InstCounterTypes of a target to values of type \p ValueT.
+/// Storage is dense: counters that the target does not have take no space.
+/// Iteration visits the values in the order of the counters given to the
+/// constructor.
+template <typename ValueT> class InstCounterMap {
+public:
+  /// Creates a default-constructed value for each counter of \p Counters.
+  explicit InstCounterMap(ArrayRef<AMDGPUInstCounter> Counters) {
+    IndexOf.fill(NoIndex);
+    Values.reserve(Counters.size());
+    for (const AMDGPUInstCounter &IC : Counters) {
+      assert(!contains(IC.getType()) && "counter listed twice");
+      IndexOf[IC.getType()] = Values.size();
+      Values.emplace_back();
+    }
+  }
+
+  bool contains(InstCounterType T) const { return IndexOf[T] != NoIndex; }
+
+  /// \pre \p T is in the map (asserted).
+  ValueT &operator[](InstCounterType T) {
+    assert(contains(T) && "counter is not in the map");
+    return Values[IndexOf[T]];
+  }
+  const ValueT &operator[](InstCounterType T) const {
+    return const_cast<InstCounterMap &>(*this)[T];
+  }
+
+  /// \returns the value of \p T, or nullptr if \p T is not in the map.
+  ValueT *getOrNull(InstCounterType T) {
+    return contains(T) ? &Values[IndexOf[T]] : nullptr;
+  }
+  const ValueT *getOrNull(InstCounterType T) const {
+    return const_cast<InstCounterMap &>(*this).getOrNull(T);
+  }
+
+  unsigned size() const { return Values.size(); }
+  auto begin() { return Values.begin(); }
+  auto end() { return Values.end(); }
+  auto begin() const { return Values.begin(); }
+  auto end() const { return Values.end(); }
+
+private:
+  static constexpr uint8_t NoIndex = ~uint8_t(0);
+  static_assert(NUM_INST_CNTS < NoIndex, "index does not fit in uint8_t");
+
+  /// Index in \ref Values of each InstCounterType, or \ref NoIndex.
+  std::array<uint8_t, NUM_INST_CNTS> IndexOf;
+  SmallVector<ValueT, 0> Values;
+};
 
 } // namespace AMDGPU
 

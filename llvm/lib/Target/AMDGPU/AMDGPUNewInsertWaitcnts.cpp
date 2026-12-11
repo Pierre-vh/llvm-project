@@ -350,11 +350,21 @@ void AMDGPUNewInsertWaitcnts::solve(Solution &Sol) {
   // solve() since it caches MachineInstr pointers, which apply() may
   // invalidate.
   WaitcntEventTrackerContext ETCtx(ST, TII, TRI, MRI, IsExpertMode, IsTgSplit);
-
-  // Out state of a given MBB.
-  DenseMap<const MachineBasicBlock *, State> OutStates;
+  // Most instructions have at most one record (one per counter they have events
+  // on), so this rarely needs to grow.
+  unsigned NumInstrs = 0;
   for (const MachineBasicBlock &MBB : MF)
-    OutStates.try_emplace(&MBB, ETCtx, MBB, InstCounters);
+    NumInstrs += MBB.size();
+  ETCtx.reserve(NumInstrs);
+
+  // Out state of each MBB, indexed by block number. Block numbers may have
+  // holes, which stay empty.
+  SmallVector<std::optional<State>, 0> OutStates(MF.getNumBlockIDs());
+  for (const MachineBasicBlock &MBB : MF)
+    OutStates[MBB.getNumber()].emplace(ETCtx, MBB, InstCounters);
+  const auto OutState = [&](const MachineBasicBlock *MBB) -> State & {
+    return *OutStates[MBB->getNumber()];
+  };
 
   // MBBs marked for force draining. This means we'll ensure the output state of
   // the block is empty before moving on. This should ideally not be invoked
@@ -396,11 +406,11 @@ void AMDGPUNewInsertWaitcnts::solve(Solution &Sol) {
     // The new out-state is built from scratch, so move the old one out instead
     // of copying it. If MBB is its own predecessor, its in-state comes from
     // Old.
-    State &New = OutStates.at(MBB);
+    State &New = OutState(MBB);
     State Old = std::exchange(New, State(ETCtx, *MBB, InstCounters));
     SmallVector<const State *, 4> Preds;
     for (const MachineBasicBlock *P : MBB->predecessors())
-      Preds.push_back(P == MBB ? &Old : &OutStates.at(P));
+      Preds.push_back(P == MBB ? &Old : &OutState(P));
 
     // The last visit always wins, so preemptively clear the solution.
     Solution::BasicBlockSolution &BS = Sol[*MBB];
@@ -1347,15 +1357,24 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
   // the block if there is none.
   bool NeedsEntryWait = IsEntryWithWaits;
 
+  // The walk does not change the block, so this stays valid.
+  const MachineBasicBlock::iterator FirstTerm = MBB.getFirstTerminator();
+
+  // True if wait instructions precede the next wait point. Its wait point is
+  // then needed to rewrite them, even if it has no wait.
+  bool HasPrecedingWaits = false;
+
   for (MachineInstr &MI : MBB.instrs()) {
     if (MI.getOpcode() == AMDGPU::WAIT_ASYNCMARK) {
       AsyncMarkWait = AsyncMarkWait.combined(
           getAsyncMarkWait(S, MI.getOperand(0).getImm(), NumAsyncMarksToErase));
+      HasPrecedingWaits = true;
       continue;
     }
 
     if (isWaitInstr(MI, IsExpertMode)) {
       Preceding.add(MI, IV);
+      HasPrecedingWaits = true;
       continue;
     }
 
@@ -1368,7 +1387,7 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
     if (MI.getOpcode() == AMDGPU::S_BARRIER_WAIT)
       clearBarrierSCCWrites(S, MI);
 
-    Solution::WaitPoint &WP = BS.emplace_back();
+    Solution::WaitPoint WP;
     WP.MI = &MI;
 
     // PWA contains the waits carried from the previous MI we visited. Think of
@@ -1384,7 +1403,7 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
 
     // If we are reaching the MBB's terminator, check if any waits are necessary
     // at the end of this MBB (e.g. force drain).
-    if (MI.getIterator() == MBB.getFirstTerminator())
+    if (MI.getIterator() == FirstTerm)
       Extra = Extra.combined(getWaitsAtEnd(S, MBB, ForceDrain));
 
     // Handle VGPR deallocation before S_ENDPGM.
@@ -1406,8 +1425,7 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
 
     // A forced drain must leave nothing in flight, e.g. if getAllZeroWaitcnt
     // misses a counter. Checked before the terminator records its own events.
-    if (MI.getIterator() == MBB.getFirstTerminator() &&
-        ForceDrain.contains(&MBB)) {
+    if (MI.getIterator() == FirstTerm && ForceDrain.contains(&MBB)) {
       assert(S.ET.empty() && S.Async.isDead(S.ET) &&
              "forced drain left events in flight");
       S.Async.clear();
@@ -1427,6 +1445,10 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
     if (VCCZ.visit(MI, hasPendingSMEM(S)))
       WP.RecomputeVCCZ = true;
 
+    if (WP.isNeeded(HasPrecedingWaits, isEndPgm(MI)))
+      BS.push_back(WP);
+    HasPrecedingWaits = false;
+
     Preceding = {};
     AsyncMarkWait = {};
     NumAsyncMarksToErase = 0;
@@ -1435,7 +1457,7 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
   }
 
   // This handles MBBs without terminators (fall-through).
-  if (MBB.getFirstTerminator() == MBB.end()) { // fallthrough block
+  if (FirstTerm == MBB.end()) { // fallthrough block
     Waitcnt Extra = PWA.W.combined(AsyncMarkWait)
                         .combined(getWaitsAtEnd(S, MBB, ForceDrain));
 
@@ -1451,12 +1473,14 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
       S.Async.clear();
     }
 
-    Solution::WaitPoint &WP = BS.emplace_back();
+    Solution::WaitPoint WP;
     WP.W = W;
     WP.NopAfterWait = PWA.AlwaysGDS && PWA.W.hasWait() &&
                       isNextNonMetaEndpgm(MBB, MBB.instr_end());
     WP.IsEntryWait = NeedsEntryWait;
     NeedsEntryWait = false;
+    if (WP.isNeeded(HasPrecedingWaits, /*IsEndPgm=*/false))
+      BS.push_back(WP);
   } else {
     // The forced wait after the last instruction is only consumed by the next
     // decision point, or by the end-of-block wait of a fallthrough block.

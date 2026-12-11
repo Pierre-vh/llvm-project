@@ -360,8 +360,9 @@ private:
   /// pushed by the next ASYNCMARK.
   AsyncMark NextMark;
 
-  /// Oldest first.
-  SmallVector<AsyncMark, 4> Marks;
+  /// Oldest first. No inline storage: most functions have no async marks, and
+  /// every block keeps a State.
+  SmallVector<AsyncMark, 0> Marks;
 };
 
 //===----------------------------------------------------------------------===//
@@ -373,9 +374,10 @@ private:
 /// applied.
 class Solution {
 public:
-  /// A point of a block where waits are emitted. A block has one before every
-  /// instruction that is neither a wait nor a meta instruction, and one at its
-  /// end if it has no terminator.
+  /// A point of a block where waits are emitted: before an instruction that is
+  /// neither a wait nor a meta instruction, or at the end of a block without
+  /// terminator. Points where applying the solution would do nothing are
+  /// omitted (see \ref isNeeded).
   struct WaitPoint {
     /// The instruction the waits go before, or nullptr for the end of the
     /// block.
@@ -402,9 +404,19 @@ public:
     /// flight, and none is a scratch store.
     /// Only on S_ENDPGM(_SAVED).
     bool SafeToDeallocVGPRs = false;
+
+    /// \returns true if applying this point can change the code.
+    /// \p HasPrecedingWaits is true if wait instructions precede the point:
+    /// they are rewritten to match \ref W, even an empty one.
+    /// \p IsEndPgm is true if \ref MI is a S_ENDPGM, which gets its VGPR
+    /// deallocation from its point.
+    bool isNeeded(bool HasPrecedingWaits, bool IsEndPgm) const {
+      return HasPrecedingWaits || IsEndPgm || W.hasWait() || NopAfterWait ||
+             IsEntryWait || RecomputeVCCZ || SafeToDeallocVGPRs;
+    }
   };
 
-  /// The wait points of a block, in program order.
+  /// The needed wait points of a block, in program order.
   using BasicBlockSolution = SmallVector<WaitPoint, 0>;
 
   /// \returns the wait points of \p MBB, or nullptr if \p MBB was never

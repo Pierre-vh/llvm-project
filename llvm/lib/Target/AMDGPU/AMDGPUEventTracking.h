@@ -158,6 +158,10 @@ public:
   /// computing it with \ref compute on first use.
   const RecordData *getOrCreate(MachineInstr *MI, const AMDGPUInstCounter &IC);
 
+  /// Pre-sizes the context for \p NumRecords records, to avoid growing it
+  /// one record at a time.
+  void reserve(unsigned NumRecords) { Records.reserve(NumRecords); }
+
 protected:
   /// Compute the \ref RecordData of a MachineInstr \p MI for a given counter
   /// \p IC. Called only on cache misses. Must be constructed with this
@@ -218,8 +222,7 @@ struct CounterData {
     }
   };
 
-  /// Info about the counter. If nullptr, then this CounterData is invalid and
-  /// represents a counter not being tracked.
+  /// Info about the counter. Never null once owned by an \ref EventTracker.
   const AMDGPUInstCounter *IC = nullptr;
 
   SmallVector<TimelineEntry, 8> Timeline;
@@ -247,8 +250,6 @@ struct CounterData {
   TimelineCache Cache;
 
   bool IsIndeterminate = false;
-
-  bool isTracked() const { return IC != nullptr; }
 
   /// \returns the wait value of \p R, which must belong to this timeline:
   uint32_t waitOf(const TimelineEntry &R) const { return waitOf(R.Stamp); }
@@ -531,10 +532,9 @@ private:
 
   const MachineBasicBlock *MBB;
 
-  /// FIXME?: We can have CounterDatas in there with a nullptr IC, which means
-  /// the counter is untracked. This wastes a bit of space but the added
-  /// complexity of worrying about that space isn't worth it.
-  SmallVector<CounterData, 0> Counters;
+  /// One entry per counter of the target: counters missing on the target are
+  /// untracked. Queries on them see an idle counter, mutations are not allowed.
+  InstCounterMap<CounterData> Counters;
 
   /// True between \ref enterBlock and \ref exitBlock.
   bool InBlock = false;
