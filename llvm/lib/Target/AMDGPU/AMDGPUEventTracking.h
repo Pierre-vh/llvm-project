@@ -33,6 +33,18 @@
 /// stores the clock value at which it was recorded (its stamp). The wait value
 /// of a record is `Clock - Stamp`, which makes \ref EventTracker::record O(1).
 ///
+/// The timeline is the single source of truth. Each counter also caches,
+/// derived from its timeline, the stamp of the youngest record of each
+/// (register unit, kind) pair, of each register unit (any kind), and of each
+/// kind, so that every \ref EventTracker::getWaitValueForYoungest query and
+/// \ref EventTracker::getPendingEvents is a lookup.
+///
+/// Compaction (see \ref EventTracker::exitBlock) removes the non-persistent
+/// records that are shadowed by younger non-persistent records on all their
+/// (register unit, kind) pairs and their kind. Persistent records never
+/// shadow others, so they can be removed out of order (see
+/// \ref EventTracker::drainIf) without losing track of older records.
+///
 /// This is a low-level API. It can be used directly for trivial waitcnt
 /// calculation (e.g. wait on a specific MI), but the typical usage is for
 /// clients to build helpers on top of it that combine the timeline with
@@ -79,14 +91,6 @@
 ///   - Improve API a bit:
 ///     - \ref EventTrackerContext:
 ///       - Make it hold the InstCounterInfo?
-///     - Shift to fully keyed tracker, so that the Kind/RU are just part of a
-///       payload of keys on each record. Leans things out a bit I think, but
-///       slightly more complex. Check state of code once all previous fixes are
-///       done first.
-/// Other thoughts
-///   - Consider only putting the the (RU, Kind) thing into the cache, and
-///     promote the cache to being an actual storage place? That'd simplify some
-///     queries I think.
 //
 //===----------------------------------------------------------------------===//
 
@@ -182,14 +186,43 @@ struct TimelineEntry {
 /// Storage structure for all information pertaining to one InstCounterType in
 /// EventTracker.
 struct CounterData {
-  using TimelineTy = SmallVector<TimelineEntry, 8>;
-  using RegUnitCacheTy = DenseMap<MCRegUnit, uint32_t>;
+  /// Key of the \ref TimelineCache::YoungestByRegUnit cache: a register unit,
+  /// of a given kind or of any kind. Kind-only lookups do not use this key (see
+  /// \ref TimelineCache::YoungestByKind).
+  using RegUnitEventKey = uint32_t;
+
+  /// \returns the key of the records that have the register unit \p RU, and
+  /// are of kind \p K if set (else of any kind).
+  static RegUnitEventKey
+  getRegUnitEventKey(MCRegUnit RU,
+                     std::optional<SingleHWEvent> K = std::nullopt);
+
+  /// Lookup tables derived from a timeline (see \ref computeCache). Each one
+  /// only contains keys of records in the timeline.
+  struct TimelineCache {
+    /// Stamp of the youngest record that has a given register unit, of a given
+    /// kind or of any kind (see \ref getRegUnitEventKey). Only used for
+    /// queries with register units.
+    DenseMap<RegUnitEventKey, uint32_t> YoungestByRegUnit;
+
+    /// Stamp of the youngest record of each kind.
+    SmallDenseMap<SingleHWEvent, uint32_t, 4> YoungestByKind;
+
+    /// Kinds of the records: the keys of \ref YoungestByKind.
+    HWEvents PendingEvents;
+
+    bool operator==(const TimelineCache &Other) const {
+      return YoungestByRegUnit == Other.YoungestByRegUnit &&
+             YoungestByKind == Other.YoungestByKind &&
+             PendingEvents == Other.PendingEvents;
+    }
+  };
 
   /// Info about the counter. If nullptr, then this CounterData is invalid and
   /// represents a counter not being tracked.
   const AMDGPUInstCounter *IC = nullptr;
 
-  TimelineTy Timeline;
+  SmallVector<TimelineEntry, 8> Timeline;
 
   /// The current value of the counter. This is a max (upper bound) across
   /// all possible execution paths at runtime. It cannot be inferred from the
@@ -209,14 +242,9 @@ struct CounterData {
   /// live.
   uint32_t Watermark = 0;
 
-  /// Cached pending events. Updated when recording new events, recomputed
-  /// whenever events are removed.
-  HWEvents PendingEventsCache;
-
-  /// Map of register unit -> Stamp of the youngest record that has that
-  /// register unit. Only contains register units of records in
-  /// \ref Timeline.
-  RegUnitCacheTy YoungestByRegUnit;
+  /// Always equal to `computeCache(Timeline)`, but kept up to date
+  /// incrementally where possible.
+  TimelineCache Cache;
 
   bool IsIndeterminate = false;
 
@@ -233,20 +261,17 @@ struct CounterData {
   /// \returns true if events recorded at \p Stamp may still be in flight.
   bool isLive(uint32_t Stamp) const { return Stamp > Watermark; }
 
-  /// \returns the stamp of the youngest record that has any of \p RegUnits,
-  /// or std::nullopt if no record has any of them.
-  std::optional<uint32_t> getYoungestStamp(ArrayRef<MCRegUnit> RegUnits) const;
+  /// \returns the stamp of the youngest record that has any of \p RegUnits
+  /// (with kind \p Kind, if set), or std::nullopt if no record matches.
+  std::optional<uint32_t>
+  getYoungestStamp(ArrayRef<MCRegUnit> RegUnits,
+                   std::optional<SingleHWEvent> Kind) const;
 
-  /// \returns the \ref YoungestByRegUnit cache of \p Timeline, which must be
-  /// sorted.
-  static RegUnitCacheTy computeYoungestByRegUnit(const TimelineTy &Timeline);
+  /// \returns the cache of \p Timeline, which must be sorted.
+  static TimelineCache computeCache(ArrayRef<TimelineEntry> Timeline);
 
-  void rebuildYoungestByRegUnit() {
-    YoungestByRegUnit = computeYoungestByRegUnit(Timeline);
-  }
-
-  /// Removes the oldest \p NumRecords records from the timeline, keeping the
-  /// register unit cache and pending events up to date.
+  /// Removes the oldest \p NumRecords records from the timeline, keeping
+  /// \ref Cache up to date.
   void eraseOldest(unsigned NumRecords);
 };
 } // namespace et_detail
@@ -320,8 +345,12 @@ public:
   /// Ends the visit of the block, which may result in compressing the internal
   /// state of the tracker to a more efficient state. Only the most recent
   /// record of each MachineInstr is kept, and only if it is either:
-  ///   - The most recent record of a given Kind or (RU, Kind) pair.
-  ///   - Persistent
+  ///   - Persistent.
+  ///   - The most recent non-persistent record of a given Kind or (RU, Kind)
+  ///     pair.
+  /// Only non-persistent records shadow each other: a persistent record never
+  /// causes another record to be removed, so removing it later (see
+  /// \ref drainIf) never exposes a missing record.
   /// \pre This tracker is in a block (asserted).
   void exitBlock();
 
@@ -426,36 +455,33 @@ public:
   /// Non-persistent records are never visited: use
   /// \ref getWaitValueForYoungest to query them.
   /// \returns true if \p Fn returned true.
+  ///
+  /// TODO: This walks the whole timeline and skips the non-persistent
+  /// records, so it is O(timeline) even when few records are persistent. If
+  /// that filtering ever shows up in profiles, keep a count of persistent
+  /// records per counter (early exit when 0), or a side index of the stamps
+  /// of persistent records.
   bool findPersistentRecord(
       InstCounterType T,
       function_ref<bool(const RecordData &, uint32_t WaitValue)> Fn) const;
 
   /// \returns the largest wait value N such that waiting for the counter \p T
-  /// to reach N or lower guarantees that the youngest record having any of
-  /// \p RegUnits (and of kind \p Kind, if set) has completed (i.e. the minimum
-  /// wait value of these records), or std::nullopt if no record matches.
-  /// An empty \p RegUnits matches no record.
+  /// to reach N or lower guarantees that the youngest matching record has
+  /// completed (i.e. the minimum wait value of the matching records), or
+  /// std::nullopt if no record matches. A record matches if:
+  ///   - \p RegUnits is not empty: it has any of \p RegUnits, and is of kind
+  ///     \p Kind if set.
+  ///   - \p RegUnits is empty: it is of kind \p Kind, with or without register
+  ///     units. If \p Kind is not set, no record matches.
   /// Conservative across merged paths.
   ///
-  /// This considers every record, persistent or not. It is stable under
-  /// compaction (see \ref exitBlock): the youngest record of each (RU, kind)
-  /// pair is never removed.
-  ///
-  /// \pre \p RegUnits is sorted.
+  /// This considers every record, persistent or not, and is a cache lookup
+  /// (O(size of \p RegUnits)). It is stable under compaction (see
+  /// \ref exitBlock): the youngest record of each (RU, kind) pair and of each
+  /// kind is never removed.
   std::optional<unsigned> getWaitValueForYoungest(
       InstCounterType T, ArrayRef<MCRegUnit> RegUnits,
       std::optional<SingleHWEvent> Kind = std::nullopt) const;
-
-  /// \returns the largest wait value N such that waiting for the counter \p T
-  /// to reach N or lower guarantees that the youngest record of kind \p Kind
-  /// has completed, or std::nullopt if no record has that kind.
-  /// Conservative across merged paths.
-  ///
-  /// This considers every record, with or without register units, persistent
-  /// or not. It is stable under compaction (see \ref exitBlock): the youngest
-  /// record of each kind is never removed.
-  std::optional<unsigned> getWaitValueForYoungest(InstCounterType T,
-                                                  SingleHWEvent Kind) const;
 
   /// \returns true if \p Other tracks the same state: for every counter, the
   /// same count and the same timeline (records compared by MI, kind and wait

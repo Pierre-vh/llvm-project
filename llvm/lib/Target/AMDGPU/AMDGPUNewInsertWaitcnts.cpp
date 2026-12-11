@@ -714,8 +714,10 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsRequiredBy(const State &S,
     if (S.ET.getPendingEvents(SmemT).contains(HWEvents::SMEM_ACCESS)) {
       SmallVector<MCRegUnit, 8> CallUnits;
       getCallAddrRegUnits(TII, TRI, MI, CallUnits);
-      waitForYoungest(W, S, SmemT, CallUnits,
-                      SingleHWEvent::encode(HWEvents::SMEM_ACCESS));
+      // An empty set of register units would match every SMEM record.
+      if (!CallUnits.empty())
+        waitForYoungest(W, S, SmemT, CallUnits,
+                        SingleHWEvent::encode(HWEvents::SMEM_ACCESS));
     }
     return W;
   }
@@ -768,7 +770,8 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsRequiredBy(const State &S,
   // is on EXP_CNT).
   if (TII.isAlwaysGDS(MI.getOpcode()) &&
       S.ET.getPendingEvents(DS_CNT).contains(HWEvents::GDS_ACCESS)) {
-    waitForYoungest(W, S, DS_CNT, SingleHWEvent::encode(HWEvents::GDS_ACCESS));
+    waitForYoungest(W, S, DS_CNT, ArrayRef<MCRegUnit>(),
+                    SingleHWEvent::encode(HWEvents::GDS_ACCESS));
   }
 
   // VCCZ bug: a VCCZ-reading branch needs to wait for pending SMEM.
@@ -1064,8 +1067,8 @@ void AMDGPUNewInsertWaitcnts::clearBarrierSCCWrites(State &S,
   // relies on no KM_CNT event being untracked: barrier signals that write SCC
   // are never compacted away (see
   // WaitcntEventTrackerContext::recordNeedsIdentity), and an older record of
-  // any other kind is only compacted away while a younger one of the same kind
-  // remains.
+  // any other kind is only compacted away while a younger non-persistent one
+  // of the same kind remains (see EventTracker::exitBlock).
   if (!S.ET.hasPending(KM_CNT))
     S.ET.drain(KM_CNT, 0);
 }

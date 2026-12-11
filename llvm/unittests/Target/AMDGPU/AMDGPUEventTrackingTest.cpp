@@ -2164,7 +2164,7 @@ TEST_F(AMDGPUGFX12EventTrackingTest, ExitBlockKeepsPersistentRecords) {
     EXPECT_EQ(LoadCnt.front().MI, &A);
     EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1)), 0u);
     EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1), Read), 0u);
-    EXPECT_EQ(ET.getWaitValueForYoungest(T, Read), 0u);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, {}, Read), 0u);
   };
   Check();
 
@@ -2274,12 +2274,12 @@ TEST_F(AMDGPUGFX12EventTrackingTest, YoungestByKind) {
   {
     EventTracker &ET = enterBlock(BB1);
     record(ET, T, S1, /*IsPersistent=*/false, Write);
-    EXPECT_EQ(ET.getWaitValueForYoungest(T, Write), 0u);
-    EXPECT_EQ(ET.getWaitValueForYoungest(T, Other), 1u);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, {}, Write), 0u);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, {}, Other), 1u);
     EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1), Other), 1u);
     EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1), Write), std::nullopt);
-    EXPECT_EQ(ET.getWaitValueForYoungest(T, ArrayRef<MCRegUnit>(), Write),
-              std::nullopt);
+    // No register units and no kind matches nothing.
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, {}), std::nullopt);
     EXPECT_EQ(numPersistentRecords(ET, T), 0u);
   }
   record(enterBlock(BB2), T, S2, /*IsPersistent=*/false, Write, RU(2));
@@ -2287,13 +2287,13 @@ TEST_F(AMDGPUGFX12EventTrackingTest, YoungestByKind) {
   // Merged: S0 = 1, S1 = 0, S2 = 0.
   EventTracker &ET = enterBlock(BB3);
   const auto Check = [&] {
-    EXPECT_EQ(ET.getWaitValueForYoungest(T, Write), 0u);
-    EXPECT_EQ(ET.getWaitValueForYoungest(T, Other), 1u);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, {}, Write), 0u);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, {}, Other), 1u);
     EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(2), Write), 0u);
     EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(2), Other), std::nullopt);
     EXPECT_EQ(ET.getWaitValueForYoungest(T, {RU(1), RU(2)}, Other), 1u);
     EXPECT_EQ(ET.getWaitValueForYoungest(T, {RU(1), RU(2)}), 0u);
-    EXPECT_EQ(ET.getWaitValueForYoungest(AMDGPU::LOAD_CNT, Write),
+    EXPECT_EQ(ET.getWaitValueForYoungest(AMDGPU::LOAD_CNT, {}, Write),
               std::nullopt);
   };
   Check();
@@ -2326,6 +2326,156 @@ TEST_F(AMDGPUGFX12EventTrackingTest, DrainIfSkipsNonPersistent) {
   });
   EXPECT_EQ(NumCalls, 1u);
   EXPECT_TRUE(TrackerRecordsChecker(ET, T).empty());
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1)), std::nullopt);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(2)), 0u);
+}
+
+/// A non-persistent record shadowed only by a younger persistent record
+/// survives compaction, so removing the persistent record with drainIf after
+/// a join falls back to it.
+TEST_F(AMDGPUGFX12EventTrackingTest,
+       CompactionKeepsRecordsShadowedByPersistent) {
+  ASSERT_TRUE(parseMIR(StoreDiamondMIR));
+  MachineFunction &MF = getMF("StoreDiamond");
+  MachineBasicBlock &BB0 = *MF.getBlockNumbered(0);
+  MachineBasicBlock &BB1 = *MF.getBlockNumbered(1);
+  // Any MachineInstr can be recorded with a custom spec.
+  MachineInstr &Y = BB0.front();
+  MachineInstr &X = *std::next(BB0.begin());
+  constexpr InstCounterType T = AMDGPU::STORE_CNT;
+  const SingleHWEvent Write =
+      SingleHWEvent::encode(HWEvents::VMEM_WRITE_ACCESS);
+
+  EventTracker &ET0 = enterBlock(BB0);
+  record(ET0, T, Y, /*IsPersistent=*/false, Write, RU(1));
+  record(ET0, T, X, /*IsPersistent=*/true, Write, RU(1));
+  ET0.exitBlock();
+#if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
+  ET0.verify();
+#endif
+
+  EventTracker &ET = enterBlock(BB1);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1)), 0u);
+
+  ET.drainIf(T, [&](const EventTracker::RecordData &R) { return R.MI == &X; });
+#if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
+  ET.verify();
+#endif
+  EXPECT_TRUE(TrackerRecordsChecker(ET, T).empty());
+  EXPECT_EQ(ET.getPendingEvents(T), HWEvents::VMEM_WRITE_ACCESS);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1)), 1u);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1), Write), 1u);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, {}, Write), 1u);
+}
+
+/// A persistent and a non-persistent record that share a stamp after a join:
+/// removing the persistent one keeps the other one visible.
+TEST_F(AMDGPUGFX12EventTrackingTest, DrainIfSameStampAfterJoin) {
+  ASSERT_TRUE(parseMIR(StoreDiamondMIR));
+  MachineFunction &MF = getMF("StoreDiamond");
+  MachineBasicBlock &BB1 = *MF.getBlockNumbered(1);
+  MachineBasicBlock &BB2 = *MF.getBlockNumbered(2);
+  MachineBasicBlock &BB3 = *MF.getBlockNumbered(3);
+  MachineInstr &S1 = BB1.front();
+  MachineInstr &S2 = BB2.front();
+  constexpr InstCounterType T = AMDGPU::STORE_CNT;
+  const SingleHWEvent Write =
+      SingleHWEvent::encode(HWEvents::VMEM_WRITE_ACCESS);
+
+  record(enterBlock(BB1), T, S1, /*IsPersistent=*/false, Write, RU(1));
+  record(enterBlock(BB2), T, S2, /*IsPersistent=*/true, Write, RU(1));
+
+  EventTracker &ET = enterBlock(BB3);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1)), 0u);
+  ET.drainIf(T, [&](const EventTracker::RecordData &R) { return R.MI == &S2; });
+
+  const auto Check = [&] {
+    EXPECT_TRUE(TrackerRecordsChecker(ET, T).empty());
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1)), 0u);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1), Write), 0u);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, {}, Write), 0u);
+  };
+  Check();
+  ET.exitBlock();
+#if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
+  ET.verify();
+#endif
+  Check();
+}
+
+/// (RU, Kind), (RU, any kind) and kind-only queries are answered separately
+/// when kinds alternate on the same register unit, across compaction.
+TEST_F(AMDGPUGFX12EventTrackingTest, AlternatingKindsOnRegUnit) {
+  ASSERT_TRUE(parseMIR(ThreeLoadsMIR));
+  MachineFunction &MF = getMF("ThreeLoads");
+  MachineBasicBlock &BB0 = *MF.getBlockNumbered(0);
+  auto It = BB0.begin();
+  MachineInstr &A = *It++;
+  MachineInstr &B = *It++;
+  MachineInstr &C = *It++;
+  constexpr InstCounterType T = AMDGPU::LOAD_CNT;
+  const SingleHWEvent Read = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
+  const SingleHWEvent Inv = SingleHWEvent::encode(HWEvents::VMEM_INV_ACCESS);
+
+  EventTracker &ET = enterBlock(BB0);
+  record(ET, T, A, /*IsPersistent=*/false, Read, RU(1));
+  record(ET, T, B, /*IsPersistent=*/false, Inv, RU(1));
+  record(ET, T, C, /*IsPersistent=*/false, Read, RU(2));
+
+  const auto Check = [&] {
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1)), 1u);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1), Read), 2u);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1), Inv), 1u);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(2), Inv), std::nullopt);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, {RU(1), RU(2)}, Read), 0u);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, {}, Read), 0u);
+    EXPECT_EQ(ET.getWaitValueForYoungest(T, {}, Inv), 1u);
+  };
+  Check();
+  ET.exitBlock();
+#if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
+  ET.verify();
+#endif
+  // A is still the youngest record of (RU 1, Read): it was not compacted away.
+  Check();
+}
+
+/// Partial drains keep every cache exact.
+TEST_F(AMDGPUGFX12EventTrackingTest, PartialDrainUpdatesCaches) {
+  ASSERT_TRUE(parseMIR(ThreeLoadsMIR));
+  MachineFunction &MF = getMF("ThreeLoads");
+  MachineBasicBlock &BB0 = *MF.getBlockNumbered(0);
+  auto It = BB0.begin();
+  MachineInstr &A = *It++;
+  MachineInstr &B = *It++;
+  MachineInstr &C = *It++;
+  constexpr InstCounterType T = AMDGPU::LOAD_CNT;
+  const SingleHWEvent Read = SingleHWEvent::encode(HWEvents::VMEM_READ_ACCESS);
+  const SingleHWEvent Inv = SingleHWEvent::encode(HWEvents::VMEM_INV_ACCESS);
+
+  EventTracker &ET = enterBlock(BB0);
+  record(ET, T, A, /*IsPersistent=*/false, Read, RU(1));
+  record(ET, T, B, /*IsPersistent=*/false, Inv, RU(1));
+  record(ET, T, C, /*IsPersistent=*/false, Read, RU(2));
+
+  // Removes A.
+  ET.drain(T, 2);
+#if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
+  ET.verify();
+#endif
+  EXPECT_EQ(ET.getPendingEvents(T),
+            HWEvents::VMEM_READ_ACCESS | HWEvents::VMEM_INV_ACCESS);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1), Read), std::nullopt);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1)), 1u);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, {}, Read), 0u);
+
+  // Removes B.
+  ET.drain(T, 1);
+#if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
+  ET.verify();
+#endif
+  EXPECT_EQ(ET.getPendingEvents(T), HWEvents::VMEM_READ_ACCESS);
+  EXPECT_EQ(ET.getWaitValueForYoungest(T, {}, Inv), std::nullopt);
   EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(1)), std::nullopt);
   EXPECT_EQ(ET.getWaitValueForYoungest(T, RU(2)), 0u);
 }

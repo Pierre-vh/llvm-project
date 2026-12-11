@@ -50,13 +50,6 @@ static bool compareRecords(const TimelineEntry &A, const TimelineEntry &B) {
   return A.Data->Ord < B.Data->Ord;
 }
 
-static HWEvents calcPendingEvents(const CounterData &CD) {
-  HWEvents Res;
-  for (const TimelineEntry &R : CD.Timeline)
-    Res |= R.Data->Kind;
-  return Res;
-}
-
 /// \returns true if \p A and \p B have the same records (MI, kind and wait
 /// value) in the same order. The clocks of the two timelines may differ and
 /// that is fine as the clock is just an implementation detail. Records are
@@ -66,21 +59,6 @@ static bool timelinesEqual(const CounterData &A, const CounterData &B) {
                [&](const TimelineEntry &RA, const TimelineEntry &RB) {
                  return RA.Data == RB.Data && A.waitOf(RA) == B.waitOf(RB);
                });
-}
-
-/// \returns true if the sorted ranges \p A and \p B have a common element.
-static bool regUnitsOverlap(ArrayRef<MCRegUnit> A, ArrayRef<MCRegUnit> B) {
-  assert(is_sorted(A) && is_sorted(B));
-  const auto *I = A.begin(), *J = B.begin();
-  while (I != A.end() && J != B.end()) {
-    if (*I < *J)
-      ++I;
-    else if (*J < *I)
-      ++J;
-    else
-      return true;
-  }
-  return false;
 }
 
 static void printEntry(raw_ostream &OS, const TimelineEntry &R,
@@ -110,26 +88,47 @@ static void printCounterData(raw_ostream &OS, const CounterData &CD,
 }
 } // namespace
 
-std::optional<uint32_t>
-et_detail::CounterData::getYoungestStamp(ArrayRef<MCRegUnit> RegUnits) const {
+/// Encoding: the register unit is in the low 16 bits, and the kind above it
+/// (raw value + 1, or 0 for any kind).
+///
+/// The register unit must stay in the low bits: the default hash of integers
+/// (`Val * 37`) only spreads low bits, so with this layout the keys of a
+/// register unit share a bucket chain, but different register units do not.
+CounterData::RegUnitEventKey
+et_detail::CounterData::getRegUnitEventKey(MCRegUnit RU,
+                                           std::optional<SingleHWEvent> K) {
+  const unsigned RUValue = static_cast<unsigned>(RU);
+  assert(RUValue <= 0xFFFF && "register unit does not fit in the key");
+  const uint32_t KindValue = K ? uint32_t(K->rawValue()) + 1 : 0;
+  return RUValue | (KindValue << 16);
+}
+
+std::optional<uint32_t> et_detail::CounterData::getYoungestStamp(
+    ArrayRef<MCRegUnit> RegUnits, std::optional<SingleHWEvent> Kind) const {
   // The youngest record has the highest stamp.
   std::optional<uint32_t> Res;
   for (MCRegUnit RU : RegUnits) {
-    auto It = YoungestByRegUnit.find(RU);
-    if (It != YoungestByRegUnit.end())
+    auto It = Cache.YoungestByRegUnit.find(getRegUnitEventKey(RU, Kind));
+    if (It != Cache.YoungestByRegUnit.end())
       Res = std::max(Res.value_or(0), It->second);
   }
   return Res;
 }
 
-CounterData::RegUnitCacheTy
-et_detail::CounterData::computeYoungestByRegUnit(const TimelineTy &Timeline) {
+CounterData::TimelineCache
+et_detail::CounterData::computeCache(ArrayRef<TimelineEntry> Timeline) {
+  TimelineCache Res;
   // The timeline is sorted by ascending stamp: walk it from the youngest
-  // record so the first stamp seen for a register unit is its youngest.
-  RegUnitCacheTy Res;
+  // record so the first stamp seen for a key is its youngest.
   for (const TimelineEntry &R : reverse(Timeline)) {
-    for (MCRegUnit RU : R.Data->RUs)
-      Res.try_emplace(RU, R.Stamp);
+    const EventTrackerContext::RecordData &D = *R.Data;
+    for (MCRegUnit RU : D.RUs) {
+      Res.YoungestByRegUnit.try_emplace(getRegUnitEventKey(RU, D.Kind),
+                                        R.Stamp);
+      Res.YoungestByRegUnit.try_emplace(getRegUnitEventKey(RU), R.Stamp);
+    }
+    Res.YoungestByKind.try_emplace(D.Kind, R.Stamp);
+    Res.PendingEvents |= D.Kind;
   }
   return Res;
 }
@@ -141,29 +140,44 @@ void et_detail::CounterData::eraseOldest(unsigned NumRecords) {
 
   if (NumRecords == Timeline.size()) {
     Timeline.clear();
-    YoungestByRegUnit.clear();
-    PendingEventsCache = HWEvents();
+    Cache.YoungestByRegUnit.clear();
+    Cache.YoungestByKind.clear();
+    Cache.PendingEvents = HWEvents();
     return;
   }
 
-  // The cache holds the stamp of the youngest record of each register unit.
-  // Records are removed oldest first, and the removed records are strictly
-  // older than the kept ones, so an entry is stale iff its record is removed.
-  // Only the register units of removed records can have such an entry.
+  // The caches hold the stamp of the youngest record of each key. Records are
+  // removed oldest first, and the removed records are strictly older than the
+  // kept ones, so an entry is stale iff its record is removed, i.e. iff its
+  // stamp is below the first kept stamp. Only the keys of removed records can
+  // have such an entry.
   const uint32_t FirstKeptStamp = Timeline[NumRecords].Stamp;
   assert(Timeline[NumRecords - 1].Stamp < FirstKeptStamp &&
          "removed and kept records must have distinct stamps");
+  const auto EraseIfStale = [&](RegUnitEventKey Key) {
+    auto It = Cache.YoungestByRegUnit.find(Key);
+    if (It != Cache.YoungestByRegUnit.end() && It->second < FirstKeptStamp)
+      Cache.YoungestByRegUnit.erase(It);
+  };
   for (const TimelineEntry &R :
        make_range(Timeline.begin(), Timeline.begin() + NumRecords)) {
     for (MCRegUnit RU : R.Data->RUs) {
-      auto It = YoungestByRegUnit.find(RU);
-      if (It != YoungestByRegUnit.end() && It->second < FirstKeptStamp)
-        YoungestByRegUnit.erase(It);
+      EraseIfStale(getRegUnitEventKey(RU, R.Data->Kind));
+      EraseIfStale(getRegUnitEventKey(RU));
+    }
+  }
+
+  const HWEvents Pending = Cache.PendingEvents;
+  for (HWEvents K : Pending) {
+    auto It = Cache.YoungestByKind.find(SingleHWEvent::encode(K));
+    assert(It != Cache.YoungestByKind.end() && "kind cache out of sync");
+    if (It->second < FirstKeptStamp) {
+      Cache.YoungestByKind.erase(It);
+      Cache.PendingEvents -= K;
     }
   }
 
   Timeline.erase(Timeline.begin(), Timeline.begin() + NumRecords);
-  PendingEventsCache = calcPendingEvents(*this);
 }
 
 EventTrackerContext::RecordData::RecordData(
@@ -281,9 +295,14 @@ EventTrackerCheckpoint EventTracker::record(InstCounterType T,
   // compact() removes the older one.
   CD.Timeline.push_back({Data, CD.Clock});
 
-  CD.PendingEventsCache |= Data->Kind;
-  for (MCRegUnit RU : Data->RUs)
-    CD.YoungestByRegUnit[RU] = CD.Clock;
+  CD.Cache.PendingEvents |= Data->Kind;
+  CD.Cache.YoungestByKind[Data->Kind] = CD.Clock;
+  for (MCRegUnit RU : Data->RUs) {
+    CD.Cache
+        .YoungestByRegUnit[CounterData::getRegUnitEventKey(RU, Data->Kind)] =
+        CD.Clock;
+    CD.Cache.YoungestByRegUnit[CounterData::getRegUnitEventKey(RU)] = CD.Clock;
+  }
 
   LLVM_DEBUG(if (EventTrackerPrintAll) {
     dbgs().indent(2) << "Updated Timeline:\n";
@@ -422,10 +441,12 @@ void EventTracker::drainIf(InstCounterType T,
   if (RmBegin == CD.Timeline.end())
     return;
 
-  // remove_if is stable, so the timeline stays sorted.
+  // remove_if is stable, so the timeline stays sorted. Compaction never
+  // removes a record because of a persistent one, so the older records that
+  // the removed ones shadowed are still in the timeline: rebuilding the caches
+  // from it is exact.
   CD.Timeline.erase(RmBegin, CD.Timeline.end());
-  CD.rebuildYoungestByRegUnit();
-  CD.PendingEventsCache = calcPendingEvents(CD);
+  CD.Cache = CounterData::computeCache(CD.Timeline);
 
   LLVM_DEBUG(if (EventTrackerPrintAll) {
     dbgs().indent(2) << "Updated Timeline:\n";
@@ -444,10 +465,16 @@ void EventTracker::compact() {
 
     // After compaction, we only want to keep the youngest record of each
     // RecordData (older ones would be collapsed by any join anyway), if it is:
-    //  - The youngest of at least one (RU, Kind) pair for the whole timeline.
-    //    Records with no RUs are checked separately: we keep the youngest of
-    //    each Kind.
-    //  - Persistent
+    //  - Persistent.
+    //  - The youngest non-persistent record of its Kind, or of at least one of
+    //    its (RU, Kind) pairs.
+    //
+    // Only non-persistent records shadow others: a persistent record may be
+    // removed out of order later (see drainIf), which must not expose a hole
+    // where the records it shadowed used to be.
+    //
+    // A removed record is never the youngest record of any of its keys, so the
+    // caches are left untouched.
     //
     // The reason the stamp is also taken into account is simple: We want to
     // preserve divergent entries. We can have 2 entries at the same stamp, and
@@ -455,27 +482,28 @@ void EventTracker::compact() {
     // also makes the result independent of the order of records with the same
     // stamp.
     SmallPtrSet<const EventTrackerContext::RecordData *, 16> SeenData;
-    SmallDenseMap<SingleHWEvent::value_type, uint32_t, 8> YoungestWithoutRUs;
-    DenseMap<std::pair<MCRegUnit, SingleHWEvent>, uint32_t> Existing;
+    // Stamp of the youngest non-persistent record of each kind and of each
+    // (RU, Kind) pair seen so far.
+    SmallDenseMap<SingleHWEvent::value_type, uint32_t, 8> YoungestOfKind;
+    DenseMap<CounterData::RegUnitEventKey, uint32_t> YoungestOfKey;
     auto RemovePred = [&](const TimelineEntry &R) {
       if (!SeenData.insert(R.Data).second)
         return true;
 
       const EventTrackerContext::RecordData &D = *R.Data;
-      bool MayDelete = true;
-      if (D.RUs.empty()) {
-        auto [It, Inserted] =
-            YoungestWithoutRUs.try_emplace(D.Kind.rawValue(), R.Stamp);
+      if (D.IsPersistent)
+        return false;
+
+      bool Shadowed = true;
+      const auto Visit = [&](auto &Map, auto Key) {
+        auto [It, Inserted] = Map.try_emplace(Key, R.Stamp);
         if (Inserted || It->second == R.Stamp)
-          MayDelete = false;
-      } else {
-        for (MCRegUnit RU : D.RUs) {
-          auto [It, Inserted] = Existing.try_emplace({RU, D.Kind}, R.Stamp);
-          if (Inserted || It->second == R.Stamp)
-            MayDelete = false;
-        }
-      }
-      return MayDelete && !D.IsPersistent;
+          Shadowed = false;
+      };
+      Visit(YoungestOfKind, D.Kind.rawValue());
+      for (MCRegUnit RU : D.RUs)
+        Visit(YoungestOfKey, CounterData::getRegUnitEventKey(RU, D.Kind));
+      return Shadowed;
     };
     auto It = remove_if(reverse(CD.Timeline), RemovePred);
     LLVM_DEBUG({
@@ -528,7 +556,7 @@ unsigned EventTracker::count(InstCounterType T) const {
 }
 
 HWEvents EventTracker::getPendingEvents(InstCounterType T) const {
-  return Counters[T].PendingEventsCache;
+  return Counters[T].Cache.PendingEvents;
 }
 
 bool EventTracker::empty() const {
@@ -577,44 +605,26 @@ std::optional<unsigned>
 EventTracker::getWaitValueForYoungest(InstCounterType T,
                                       ArrayRef<MCRegUnit> RegUnits,
                                       std::optional<SingleHWEvent> Kind) const {
-  assert(is_sorted(RegUnits) && "register units are not sorted");
   const CounterData &CD = Counters[T];
   if (!CD.isTracked())
     return std::nullopt;
-
-  // The youngest record that has any of RegUnits, whatever its kind.
-  std::optional<uint32_t> EndStamp = CD.getYoungestStamp(RegUnits);
-  if (!EndStamp)
-    return std::nullopt;
-  if (!Kind)
-    return CD.waitOf(*EndStamp);
-
-  // FIXME: This is a linear scan, bounded by the youngest record that has any
-  // of RegUnits. Records are sorted by stamp first, so searching purely with
-  // the stamp is fine.
-  const auto *End = upper_bound(
-      CD.Timeline, *EndStamp,
-      [](uint32_t Stamp, const TimelineEntry &R) { return Stamp < R.Stamp; });
-  for (const TimelineEntry &R : reverse(make_range(CD.Timeline.begin(), End))) {
-    if (R.Data->Kind == *Kind && regUnitsOverlap(R.Data->RUs, RegUnits))
-      return CD.waitOf(R);
-  }
-  return std::nullopt;
-}
-
-std::optional<unsigned>
-EventTracker::getWaitValueForYoungest(InstCounterType T,
-                                      SingleHWEvent Kind) const {
-  const CounterData &CD = Counters[T];
-  if (!CD.isTracked() || !CD.PendingEventsCache.contains(Kind))
+  // Fast path, also guarantees that Kind is an event of the counter.
+  if (Kind && !CD.Cache.PendingEvents.contains(*Kind))
     return std::nullopt;
 
-  // FIXME: This is a linear scan.
-  for (const TimelineEntry &R : reverse(CD.Timeline)) {
-    if (R.Data->Kind == Kind)
-      return CD.waitOf(R);
+  if (RegUnits.empty()) {
+    if (!Kind)
+      return std::nullopt;
+    auto It = CD.Cache.YoungestByKind.find(*Kind);
+    assert(It != CD.Cache.YoungestByKind.end() &&
+           "pending events cache is out of sync with the kind cache");
+    return CD.waitOf(It->second);
   }
-  llvm_unreachable("pending events cache is out of sync with the timeline");
+
+  std::optional<uint32_t> Stamp = CD.getYoungestStamp(RegUnits, Kind);
+  if (!Stamp)
+    return std::nullopt;
+  return CD.waitOf(*Stamp);
 }
 
 #if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
@@ -689,18 +699,16 @@ void EventTracker::verify() const {
       llvm_unreachable("live records are not sorted!");
     }
 
-    HWEvents PendingEvents = calcPendingEvents(C);
-    if (PendingEvents != C.PendingEventsCache) {
+    const CounterData::TimelineCache Expected =
+        CounterData::computeCache(C.Timeline);
+    if (!(Expected == C.Cache)) {
       OnError();
-      dbgs() << "Current Pending Events: " << PendingEvents << "\n";
-      dbgs() << "Cached Pending Events: " << C.PendingEventsCache << "\n";
-      llvm_unreachable("pending events cache is incorrect!");
-    }
-
-    if (CounterData::computeYoungestByRegUnit(C.Timeline) !=
-        C.YoungestByRegUnit) {
-      OnError();
-      llvm_unreachable("register unit cache is out of sync with the timeline!");
+      dbgs() << "Expected Pending Events: " << Expected.PendingEvents << "\n";
+      dbgs() << "Cached Pending Events: " << C.Cache.PendingEvents << "\n";
+      dbgs() << "Expected/Cached (RU, Kind) entries: "
+             << Expected.YoungestByRegUnit.size() << '/'
+             << C.Cache.YoungestByRegUnit.size() << '\n';
+      llvm_unreachable("cache is out of sync with the timeline!");
     }
   }
 }
@@ -792,8 +800,7 @@ void EventTracker::mergeIncomings(CounterData &OldCData,
   // is total, so the iteration order of Acc does not matter.
   sort(CData.Timeline, compareRecords);
 
-  CData.rebuildYoungestByRegUnit();
-  CData.PendingEventsCache = calcPendingEvents(CData);
+  CData.Cache = CounterData::computeCache(CData.Timeline);
 
   OldCData = std::move(CData);
 }
