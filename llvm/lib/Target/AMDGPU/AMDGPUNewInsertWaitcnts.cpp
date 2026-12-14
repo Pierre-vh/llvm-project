@@ -206,17 +206,16 @@ private:
   /// These are state-independent waits which are required by the ISA.
   Waitcnt getAlwaysRequiredWaitsBefore(const MachineInstr &MI) const;
 
-  /// Adds to \p W the waits on the counter of \p IC that \p MI needs for its
-  /// register (RAW, WAW, WAR) and memory dependencies. \p Q is the query of
-  /// \p MI on \p IC.
-  void addDependencyWaits(Waitcnt &W, const State &S, const DependencyQuery &Q,
-                          const MachineInstr &MI,
+  /// Adds to \p W the waits on the counter of \p IC that the instruction of
+  /// \p Ops needs for its register (RAW, WAW, WAR) and memory dependencies.
+  void addDependencyWaits(Waitcnt &W, const State &S,
+                          const DependencyOperands &Ops,
                           const AMDGPUInstCounter &IC) const;
 
-  /// \returns true if \p MI has a memory dependency on \p P. (e.g. LDS access
-  /// after aliasing DMAs). \p Q is the query of \p MI on the counter of \p P.
-  bool hasMemDependencyOn(const DependencyQuery &Q, const MachineInstr &MI,
-                          const MachineInstr &P) const;
+  /// Adds to \p W the waits on the counter of \p IC that \p MI needs for its
+  /// memory dependencies (e.g. LDS access after an aliasing LDS DMA).
+  void addMemDependencyWaits(Waitcnt &W, const State &S, const MachineInstr &MI,
+                             const AMDGPUInstCounter &IC) const;
 
   /// \returns true if events pending on \p T may complete out of order, in
   /// which case only a wait for 0 guarantees anything.
@@ -736,21 +735,17 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsRequiredBy(const State &S,
   // require any waits.
   const bool CheckOperands = !isEndPgm(MI);
 
+  // The operands of MI that may carry a dependency, collected once for every
+  // counter, and only if a counter has pending events.
+  std::optional<DependencyOperands> Ops;
   for (const AMDGPUInstCounter &IC : InstCounters) {
     const InstCounterType T = IC.getType();
     if (!CheckOperands || S.ET.getPendingEvents(T).none())
       continue;
 
-    // Everything that doesn't depend on the record is computed once here, and
-    // counters that no record can match are not scanned at all.
-    /// FIXME: We could cache this for the whole function, it'd make
-    ///        repeated fixpoint iteration a bit simpler, which is good.
-    const DependencyQuery Q =
-        DependencyQuery::computeFor(MI, IC, ST, IsExpertMode, IsTgSplit);
-    if (!Q.canMatch(S.ET.getPendingEvents(T)))
-      continue;
-
-    addDependencyWaits(W, S, Q, MI, IC);
+    if (!Ops)
+      Ops.emplace(MI, ST, IsExpertMode, IsTgSplit);
+    addDependencyWaits(W, S, *Ops, IC);
   }
 
   // Counters that must be empty before MI, simplified like any other wait,
@@ -838,49 +833,78 @@ Waitcnt AMDGPUNewInsertWaitcnts::getAlwaysRequiredWaitsBefore(
 }
 
 void AMDGPUNewInsertWaitcnts::addDependencyWaits(
-    Waitcnt &W, const State &S, const DependencyQuery &Q,
-    const MachineInstr &MI, const AMDGPUInstCounter &IC) const {
+    Waitcnt &W, const State &S, const DependencyOperands &Ops,
+    const AMDGPUInstCounter &IC) const {
+  const MachineInstr &MI = Ops.getInstr();
   const InstCounterType T = IC.getType();
   const HWEvents Pending = S.ET.getPendingEvents(T);
 
-  // Each step below only tightens W[T], so the cheap steps go first.
+  // Each query below can only make W[T] stricter, so the order of the queries
+  // does not matter. A query on several register units waits for the youngest
+  // record that has any of them, so the units may come in any order and may
+  // repeat: they are not sorted nor uniqued.
 
-  // This is the fastest query as it uses the tracker's cache.
-  waitForYoungest(W, S, T, Q.AlwaysUnits);
+  // Units checked against every record, gathered to query the tracker once.
+  SmallVector<MCRegUnit, 16> AlwaysUnits;
+  for (const DependencyOperands::Operand &Op : Ops.operands()) {
+    const OperandCheck Check = Ops.getCheck(Op, IC);
+    if (Check == OperandCheck::None)
+      continue;
 
-  // Whether the writes are in order depends on the kind of the record: query
-  // each kind that is not in order with MI.
-  if (!Q.UnlessInOrderWriteUnits.empty()) {
-    for (HWEvents Kind : Pending) {
-      if (isInOrderVGPRWrite(ST, MI, Kind))
-        continue;
-      waitForYoungest(W, S, T, Q.UnlessInOrderWriteUnits,
-                      SingleHWEvent::encode(Kind));
+    const MCRegister CheckReg = Ops.getRegToCheck(Op, IC);
+    if (!CheckReg.isValid())
+      continue;
+    assert((CheckReg != AMDGPU::SCC || Check == OperandCheck::Always) &&
+           "SCC is only checked against every record");
+
+    switch (Check) {
+    case OperandCheck::Always:
+      append_range(AlwaysUnits, TRI.regunits(CheckReg));
+      break;
+    case OperandCheck::UnlessInOrderWrite: {
+      // Whether the writes are in order depends on the kind of the record:
+      // query each kind that is not in order with MI.
+      const SmallVector<MCRegUnit, 8> Units(TRI.regunits(CheckReg));
+      for (HWEvents Kind : Pending) {
+        if (!isInOrderVGPRWrite(ST, MI, Kind))
+          waitForYoungest(W, S, T, Units, SingleHWEvent::encode(Kind));
+      }
+      break;
+    }
+    case OperandCheck::LDSDirOnly:
+      // Only EXP_LDS_ACCESS records conflict.
+      if (Pending.contains(HWEvents::EXP_LDS_ACCESS)) {
+        const SmallVector<MCRegUnit, 8> Units(TRI.regunits(CheckReg));
+        waitForYoungest(W, S, T, Units,
+                        SingleHWEvent::encode(HWEvents::EXP_LDS_ACCESS));
+      }
+      break;
+    case OperandCheck::None:
+      llvm_unreachable("handled above");
     }
   }
+  // An empty set of register units would be a query on every record.
+  if (!AlwaysUnits.empty())
+    waitForYoungest(W, S, T, AlwaysUnits);
 
-  // Only EXP_LDS_ACCESS records conflict.
-  if (!Q.LDSDirOnlyUnits.empty() &&
-      Pending.contains(HWEvents::EXP_LDS_ACCESS)) {
-    waitForYoungest(W, S, T, Q.LDSDirOnlyUnits,
-                    SingleHWEvent::encode(HWEvents::EXP_LDS_ACCESS));
-  }
-
-  // Only LDS DMA writes and SMEM loads can be memory dependencies, and they are
-  // persistent (see WaitcntEventTrackerContext::recordNeedsIdentity), so their
-  // records can be iterated.
-  if (Q.hasMemChecks()) {
-    waitForMatchingRecords(W, S, T, [&](const MachineInstr &P) {
-      return hasMemDependencyOn(Q, MI, P);
-    });
-  }
+  addMemDependencyWaits(W, S, MI, IC);
 }
 
-bool AMDGPUNewInsertWaitcnts::hasMemDependencyOn(const DependencyQuery &Q,
-                                                 const MachineInstr &MI,
-                                                 const MachineInstr &P) const {
-  if (!Q.hasMemChecks())
-    return false;
+void AMDGPUNewInsertWaitcnts::addMemDependencyWaits(
+    Waitcnt &W, const State &S, const MachineInstr &MI,
+    const AMDGPUInstCounter &IC) const {
+  // Only LDS DMA writes and SMEM loads can be memory dependencies, and they are
+  // persistent (see WaitcntEventTrackerContext::recordNeedsIdentity), so their
+  // records can be iterated. The cheap checks on MI (mayDependOnLDSDMA,
+  // mayDependOnSMEMLoad) avoid walking the records when they clearly can't
+  // match.
+  //
+  // The checks are restricted to the counter of the dependency: LDS DMA writes
+  // and SMEM loads may also be recorded on other counters (e.g. X_CNT), which
+  // must not wait for them.
+  const InstCounterType T = IC.getType();
+  assert(!(T == LOAD_CNT && IC.getEvents().contains(HWEvents::SMEM_ACCESS)) &&
+         "both memory dependencies on the same counter");
 
   // LDS DMA → LDS access (SIW:2437-2463). Back-to-back LDS DMAs don't wait
   // for each other.
@@ -894,12 +918,12 @@ bool AMDGPUNewInsertWaitcnts::hasMemDependencyOn(const DependencyQuery &Q,
   //    but no LDS DMA slot ever gets an EXP_CNT score (the slot bookkeeping
   //    is only in the non-EXP branch of updateByEvent), so it is dead code
   //    and not ported.
-  //
-  // Q.MayDependOnLDSDMA: LOAD_CNT, MI is not an LDS DMA, MI has an LDS
-  // memoperand.
-  if (Q.MayDependOnLDSDMA && TII.isNonAsyncLdsDmaWrite(P) &&
-      mayAccessLDSWrittenByDMA(AA, MI, P))
-    return true;
+  if (T == LOAD_CNT && mayDependOnLDSDMA(MI)) {
+    waitForMatchingRecords(W, S, T, [&](const MachineInstr &P) {
+      return TII.isNonAsyncLdsDmaWrite(P) &&
+             mayAccessLDSWrittenByDMA(AA, MI, P);
+    });
+  }
 
   // SMEM load → store to the same address: WAR (SIW:2428-2435).
   //
@@ -907,12 +931,12 @@ bool AMDGPUNewInsertWaitcnts::hasMemDependencyOn(const DependencyQuery &Q,
   // dependent map of loaded addresses (SLoadAddresses) and forces a wait
   // whenever the address matches, even if the load has completed. Here only
   // pending loads match. The wait still goes to 0, since SMEM is out of order.
-  //
-  // Q.MayDependOnSMEMLoad: SMEM counter, MI has a store memoperand.
-  if (Q.MayDependOnSMEMLoad && TII.isSMRD(P) && mayStoreToLoadedAddress(MI, P))
-    return true;
-
-  return false;
+  if (IC.getEvents().contains(HWEvents::SMEM_ACCESS) &&
+      mayDependOnSMEMLoad(MI)) {
+    waitForMatchingRecords(W, S, T, [&](const MachineInstr &P) {
+      return TII.isSMRD(P) && mayStoreToLoadedAddress(MI, P);
+    });
+  }
 }
 
 bool AMDGPUNewInsertWaitcnts::isOutOfOrder(const State &S,

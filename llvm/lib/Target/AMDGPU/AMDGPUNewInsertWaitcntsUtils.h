@@ -121,7 +121,8 @@ bool trackedRegsOverlap(const SIRegisterInfo &TRI, MCRegister A, MCRegister B);
 /// other register, which is fine as it only overlaps itself.
 ///
 /// The register units are a function of (\p MI, \p T) only, and match the
-/// register units of \ref DependencyQuery, so that a dependency on a register
+/// register units checked for the operands of later instructions (see
+/// \ref DependencyOperands::getRegToCheck), so that a dependency on a register
 /// is a cache lookup (see \ref EventTracker::getWaitValueForYoungest).
 void getTrackedRegUnits(const SIInstrInfo &TII, const SIRegisterInfo &TRI,
                         const MachineRegisterInfo &MRI, const MachineInstr &MI,
@@ -186,65 +187,82 @@ private:
 bool isInOrderVGPRWrite(const GCNSubtarget &ST, const MachineInstr &MI,
                         HWEvents PendingKind);
 
-/// Per-(MI, counter) dependency check inputs that don't depend on the
-/// record being checked, nor on the state. This is computed once (see
-/// \ref computeFor) and then matched against the counter's timeline.
-///
-/// The registers of MI that could conflict with an in-flight event on the
-/// counter are stored as sorted, unique register units (see
-/// \ref getTrackedRegUnits), in one of the *Units fields depending on which
-/// records they are checked against. Only registers in an allocatable class,
-/// and SCC, are stored.
-struct DependencyQuery {
-  /// Registers checked against every record.
-  SmallVector<MCRegUnit, 16> AlwaysUnits;
-  /// VGPR defs on LOAD_CNT, SAMPLE_CNT and BVH_CNT, when MI only updates
-  /// VM_CNT and the target writes VGPRs in order. They are only checked
-  /// against records whose VGPR write is not in order with MI's write (see
-  /// \ref isInOrderVGPRWrite). Otherwise, VGPR defs on these counters are in
-  /// \ref AlwaysUnits.
-  SmallVector<MCRegUnit, 4> UnlessInOrderWriteUnits;
-  /// VGPR uses on EXP_CNT. They are only checked against records of kind
-  /// EXP_LDS_ACCESS, i.e. LDS direct and parameter loads (LDSDIR).
+/// How a register operand of an instruction is checked against the records
+/// of a counter.
+enum class OperandCheck {
+  /// Never conflicts with the counter.
+  None,
+  /// Against every record.
+  Always,
+  /// Against every record whose VGPR write is not in order with the
+  /// instruction's write (see \ref isInOrderVGPRWrite). Used for VGPR defs on
+  /// LOAD_CNT, SAMPLE_CNT and BVH_CNT, when the instruction only updates
+  /// VM_CNT and the target writes VGPRs in order.
+  UnlessInOrderWrite,
+  /// Only against records of kind EXP_LDS_ACCESS, i.e. LDS direct and
+  /// parameter loads (LDSDIR). Used for VGPR uses on EXP_CNT.
   /// This is more precise than the old pass, which waits on any EXP_CNT
   /// event of the register once an LDSDIR load is pending (SIW:2521-2525).
   /// Only LDSDIR loads write a register asynchronously: every other EXP_CNT
   /// event locks registers that it reads, which is RAR for a use.
-  SmallVector<MCRegUnit, 4> LDSDirOnlyUnits;
-  /// MI may access LDS written by a pending LDS DMA (LOAD_CNT only).
-  /// Conservative approximation used to avoid doing AA checks when they are
-  /// clearly not needed.
-  bool MayDependOnLDSDMA = false;
-  /// MI may store to an address read by a pending SMEM load (SMEM counter
-  /// only). Conservative in the same way as \ref MayDependOnLDSDMA.
-  bool MayDependOnSMEMLoad = false;
-
-  /// \returns the query of \p MI on counter \p IC.
-  ///
-  /// This is a pure function of its arguments: the result stays valid for as
-  /// long as \p MI and the MIR it refers to are not modified.
-  ///
-  /// \param IsExpertMode, IsTgSplit See \ref getEventsFor.
-  static DependencyQuery computeFor(const MachineInstr &MI,
-                                    const AMDGPUInstCounter &IC,
-                                    const GCNSubtarget &ST, bool IsExpertMode,
-                                    bool IsTgSplit);
-
-  /// \returns true if there are register checks that apply to records of
-  /// every kind, i.e. other than \ref LDSDirOnlyUnits.
-  bool hasRegChecks() const {
-    return !AlwaysUnits.empty() || !UnlessInOrderWriteUnits.empty();
-  }
-  bool hasMemChecks() const { return MayDependOnLDSDMA || MayDependOnSMEMLoad; }
-
-  /// \returns false if no record of the counter can match, given the events
-  /// \p Pending on the counter.
-  bool canMatch(HWEvents Pending) const {
-    return hasRegChecks() || hasMemChecks() ||
-           (!LDSDirOnlyUnits.empty() &&
-            Pending.contains(HWEvents::EXP_LDS_ACCESS));
-  }
+  LDSDirOnly,
 };
+
+/// The register operands of an instruction that may carry a dependency on an
+/// in-flight event, and the per-counter checks to run on them.
+///
+/// The operands are collected once per instruction, for every counter: those
+/// that never conflict with any counter, or that can't overlap a tracked
+/// register (see \ref getRegToCheck), are left out. Each counter then only
+/// checks the few operands left.
+class DependencyOperands {
+public:
+  /// A register operand, with the properties that don't depend on the
+  /// counter.
+  struct Operand {
+    MCRegister Reg;
+    bool IsDef;
+    bool IsVector;
+  };
+
+  /// Collects the operands of \p MI.
+  /// \param IsExpertMode, IsTgSplit See \ref getEventsFor.
+  DependencyOperands(const MachineInstr &MI, const GCNSubtarget &ST,
+                     bool IsExpertMode, bool IsTgSplit);
+
+  const MachineInstr &getInstr() const { return MI; }
+
+  ArrayRef<Operand> operands() const { return Ops; }
+
+  /// \returns how \p Op is checked against the records of \p IC.
+  OperandCheck getCheck(const Operand &Op, const AMDGPUInstCounter &IC) const;
+
+  /// \returns the register whose units are checked on \p IC for \p Op, or an
+  /// invalid register if it can't overlap any tracked register (see
+  /// \ref getTrackedRegUnits). This is the enclosing 32-bit VGPR when a 16-bit
+  /// write may clobber the other half (D16Writes32BitVgpr), and \p Op's
+  /// register otherwise.
+  MCRegister getRegToCheck(const Operand &Op,
+                           const AMDGPUInstCounter &IC) const;
+
+private:
+  const MachineInstr &MI;
+  const GCNSubtarget &ST;
+  const bool IsExpertMode;
+  const bool IsTgSplit;
+  SmallVector<Operand, 8> Ops;
+};
+
+/// \returns true if \p MI may access LDS written by a pending LDS DMA, which
+/// is tracked on LOAD_CNT. This is a conservative approximation, used to avoid
+/// alias analysis checks (see \ref mayAccessLDSWrittenByDMA) when they are
+/// clearly not needed.
+bool mayDependOnLDSDMA(const MachineInstr &MI);
+
+/// \returns true if \p MI may store to an address read by a pending SMEM load.
+/// Conservative in the same way as \ref mayDependOnLDSDMA (see
+/// \ref mayStoreToLoadedAddress).
+bool mayDependOnSMEMLoad(const MachineInstr &MI);
 
 /// \returns true if \p MI may access LDS memory written by the LDS DMA
 /// instruction \p DMA. Only LDS and flat memory operands of \p MI are

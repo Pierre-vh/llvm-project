@@ -260,6 +260,8 @@ void EventTracker::exitBlock() {
   // the invariants of compacted timelines.
   InBlock = false;
   compact();
+  // TODO: Free the caches in release builds ? The verifier can use them
+  //       in debug builds, but in release builds nothing needs them.
 }
 
 EventTrackerCheckpoint EventTracker::record(InstCounterType T,
