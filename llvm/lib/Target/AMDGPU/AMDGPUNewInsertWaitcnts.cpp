@@ -32,6 +32,7 @@
 #include "llvm/CodeGen/MachinePostDominators.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Target/TargetMachine.h"
+#include <array>
 #include <optional>
 
 using namespace llvm;
@@ -127,10 +128,13 @@ private:
 
   /// Counters to drain at the end of a loop preheader.
   struct PreheaderFlush {
-    /// Wait for all VMEM loads (LOAD_CNT, SAMPLE_CNT, BVH_CNT).
-    bool VmCnt = false;
-    /// Wait for all DS accesses (DS_CNT). GFX12+ only.
-    bool DsCnt = false;
+    /// All counters that can appear in \ref CountersToFlush: the VMEM load
+    /// counters (LOAD_CNT, SAMPLE_CNT, BVH_CNT) and DS_CNT (GFX12+ only).
+    static constexpr std::array<InstCounterType, 4> FlushableCounters = {
+        LOAD_CNT, SAMPLE_CNT, BVH_CNT, DS_CNT};
+
+    /// Counters to fully drain, a subset of \ref FlushableCounters.
+    SmallVector<InstCounterType, FlushableCounters.size()> CountersToFlush;
   };
 
   /// \param S the state of \p MBB before its terminator
@@ -476,6 +480,17 @@ AMDGPUNewInsertWaitcnts::PreheaderFlush
 AMDGPUNewInsertWaitcnts::shouldFlushPreheader(const State &S,
                                               const MachineBasicBlock &MBB) {
   PreheaderFlush F;
+
+  // Bail early if none of the flushable counters have any pending events.
+  // NOTE: We could be a bit smarter here and check instead we have seen any
+  //       records with at least one RU. Currently, hasPending returns true if
+  //       the counter is indeterminate, but we only care about whether we can
+  //       have any dependency on a RU. This is a fairly niche case so not
+  //       worth worrying about so far.
+  if (none_of(PreheaderFlush::FlushableCounters,
+              [&](InstCounterType T) { return S.ET.hasPending(T); }))
+    return F;
+
   const WaitcntLoopPreheaderInfo::Entry *L = LoopPreInfo.getPreheaderInfo(MBB);
   if (!L)
     return F;
@@ -505,8 +520,11 @@ AMDGPUNewInsertWaitcnts::shouldFlushPreheader(const State &S,
     else if (IsPending(DS_CNT, RU))
       HasDSAccessedUnit = true;
   }
-  F.VmCnt = VmCandidate && HasVMemLoadedUnit;
-  F.DsCnt = L->DSFlushCandidate && HasDSAccessedUnit;
+
+  if (VmCandidate && HasVMemLoadedUnit)
+    F.CountersToFlush.append({LOAD_CNT, SAMPLE_CNT, BVH_CNT});
+  if (L->DSFlushCandidate && HasDSAccessedUnit)
+    F.CountersToFlush.push_back(DS_CNT);
   return F;
 }
 
@@ -522,13 +540,8 @@ Waitcnt AMDGPUNewInsertWaitcnts::getWaitsAtEnd(
   }
 
   // FIXME?: Recomputed every visit; is that fine or can we do better?
-  PreheaderFlush F = shouldFlushPreheader(S, MBB);
-  if (F.VmCnt) {
-    for (InstCounterType T : {LOAD_CNT, SAMPLE_CNT, BVH_CNT})
-      waitForAll(W, S, T);
-  }
-  if (F.DsCnt)
-    waitForAll(W, S, DS_CNT);
+  for (InstCounterType T : shouldFlushPreheader(S, MBB).CountersToFlush)
+    waitForAll(W, S, T);
 
   return W;
 }
@@ -957,9 +970,9 @@ bool AMDGPUNewInsertWaitcnts::isOutOfOrder(const State &S,
     return true;
 
   // Without vscnt, LOAD_CNT also counts stores, and all of these events
-  // complete in order with respect to each other. This includes the untracked
-  // stores of an indeterminate LOAD_CNT (from the caller or a callee), which
-  // are older than every tracked event.
+  // complete in order with respect to each other. We also assume that all
+  // indeterminate events are older than every tracked events, so this
+  // means we do not need to force waitcnt 0 in such cases.
   if (T == LOAD_CNT && !ST.hasVscnt())
     return false;
 

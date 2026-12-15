@@ -520,9 +520,7 @@ class WaitcntLoopPreheaderInfo {
 public:
   WaitcntLoopPreheaderInfo(const MachineFunction &MF,
                            const MachineLoopInfo &MLI)
-      : MF(MF), MLI(MLI) {
-    init();
-  }
+      : MF(MF), MLI(MLI) {}
 
   struct Entry {
     bool HasVMemLoad;
@@ -533,16 +531,19 @@ public:
   };
 
   /// \returns Iff \p MBB is a loop pre-header, return information about that
-  /// pre-header.
+  /// pre-header. The information is computed on the first query for a given
+  /// pre-header. The returned pointer is only valid until the next call.
   const WaitcntLoopPreheaderInfo::Entry *
-  getPreheaderInfo(const MachineBasicBlock &MBB) const;
+  getPreheaderInfo(const MachineBasicBlock &MBB);
 
 private:
-  void init();
+  /// Scans the blocks of \p ML to fill \p E.
+  void computeEntry(const MachineLoop &ML, Entry &E);
 
   const MachineFunction &MF;
   const MachineLoopInfo &MLI;
 
+  /// Filled lazily by \ref getPreheaderInfo.
   DenseMap<const MachineLoop *, Entry> Entries;
 };
 

@@ -800,7 +800,7 @@ static bool isVMEMOrFlatVMEM(const SIInstrInfo &TII, const MachineInstr &MI) {
 }
 
 const WaitcntLoopPreheaderInfo::Entry *
-WaitcntLoopPreheaderInfo::getPreheaderInfo(const MachineBasicBlock &MBB) const {
+WaitcntLoopPreheaderInfo::getPreheaderInfo(const MachineBasicBlock &MBB) {
   // MBB is outside the loop it preheads: look the loop up via its successor.
   // MBB may itself be inside an outer loop (preheader of an inner loop).
   const MachineBasicBlock *Succ = MBB.getSingleSuccessor();
@@ -811,126 +811,124 @@ WaitcntLoopPreheaderInfo::getPreheaderInfo(const MachineBasicBlock &MBB) const {
   if (!ML || ML->getLoopPreheader() != &MBB)
     return nullptr;
 
-  auto It = Entries.find(ML);
-  if (It == Entries.end())
-    return nullptr;
+  // Entries are computed lazily, on the first query for the loop's preheader.
+  auto [It, Inserted] = Entries.try_emplace(ML);
+  if (Inserted)
+    computeEntry(*ML, It->second);
   return &It->second;
 }
 
-void WaitcntLoopPreheaderInfo::init() {
+void WaitcntLoopPreheaderInfo::computeEntry(const MachineLoop &ML, Entry &E) {
   const GCNSubtarget &ST = MF.getSubtarget<GCNSubtarget>();
   const SIInstrInfo &TII = *ST.getInstrInfo();
   const SIRegisterInfo &TRI = *ST.getRegisterInfo();
   const MachineRegisterInfo &MRI = MF.getRegInfo();
 
-  for (const MachineLoop *ML : MLI.getLoopsInPreorder()) {
-    Entry &E = Entries[ML];
-    E.HasVMemLoad = false;
-    E.HasVMemStore = false;
+  E.HasVMemLoad = false;
+  E.HasVMemStore = false;
 
-    // Units written by VMEM loads in the loop. Kept local: only needed to
-    // derive LoadedValueUsedInLoop.
-    DenseSet<MCRegUnit> VMemLoadDefUnits;
+  // Units written by VMEM loads in the loop. Kept local: only needed to
+  // derive LoadedValueUsedInLoop.
+  DenseSet<MCRegUnit> VMemLoadDefUnits;
 
-    // DS_CNT flush tracking, only on GFX12+, where
-    // DS_CNT is a separate counter. Unlike the VMEM tracking, this depends on
-    // the program order.
-    //  - TrackSimpleDSOpt: no DS store, and no DS read result used after the
-    //    read in the loop body. A use before the read is the prefetch pattern
-    //    (value from the previous iteration) and is allowed.
-    //  - TrackDSFlushPoint: single-block loop with no DS store. Tracks the
-    //    position of the youngest DS read that must complete within an
-    //    iteration (the "flush point").
-    bool TrackSimpleDSOpt = ST.hasExtendedWaitCounts();
-    bool TrackDSFlushPoint = TrackSimpleDSOpt && ML->getNumBlocks() == 1;
+  // DS_CNT flush tracking, only on GFX12+, where
+  // DS_CNT is a separate counter. Unlike the VMEM tracking, this depends on
+  // the program order.
+  //  - TrackSimpleDSOpt: no DS store, and no DS read result used after the
+  //    read in the loop body. A use before the read is the prefetch pattern
+  //    (value from the previous iteration) and is allowed.
+  //  - TrackDSFlushPoint: single-block loop with no DS store. Tracks the
+  //    position of the youngest DS read that must complete within an
+  //    iteration (the "flush point").
+  bool TrackSimpleDSOpt = ST.hasExtendedWaitCounts();
+  bool TrackDSFlushPoint = TrackSimpleDSOpt && ML.getNumBlocks() == 1;
 
-    DenseSet<MCRegUnit> DSReadDefUnits;
+  DenseSet<MCRegUnit> DSReadDefUnits;
 
-    // Position of the last DS read writing each unit, counted from the top of
-    // the loop.
-    DenseMap<MCRegUnit, unsigned> LastDSReadPosition;
-    unsigned DSReadPosition = 0;
-    unsigned LastDSFlushPosition = 0;
+  // Position of the last DS read writing each unit, counted from the top of
+  // the loop.
+  DenseMap<MCRegUnit, unsigned> LastDSReadPosition;
+  unsigned DSReadPosition = 0;
+  unsigned LastDSFlushPosition = 0;
 
-    // RU is used or overwritten: the last DS read writing it, and all older
-    // DS reads (FIFO order), must complete within the iteration.
-    auto UpdateDSFlushPoint = [&](MCRegUnit RU) {
-      if (!TrackDSFlushPoint)
-        return;
-      if (auto It = LastDSReadPosition.find(RU); It != LastDSReadPosition.end())
-        LastDSFlushPosition = std::max(LastDSFlushPosition, It->second);
-    };
+  // RU is used or overwritten: the last DS read writing it, and all older
+  // DS reads (FIFO order), must complete within the iteration.
+  auto UpdateDSFlushPoint = [&](MCRegUnit RU) {
+    if (!TrackDSFlushPoint)
+      return;
+    if (auto It = LastDSReadPosition.find(RU); It != LastDSReadPosition.end())
+      LastDSFlushPosition = std::max(LastDSFlushPosition, It->second);
+  };
 
-    for (const MachineBasicBlock *MBB : ML->blocks()) {
-      for (const MachineInstr &MI : *MBB) {
-        if (MI.isMetaInstruction())
+  for (const MachineBasicBlock *MBB : ML.blocks()) {
+    for (const MachineInstr &MI : *MBB) {
+      if (MI.isMetaInstruction())
+        continue;
+
+      if (isVMEMOrFlatVMEM(TII, MI)) {
+        E.HasVMemLoad |= MI.mayLoad();
+        E.HasVMemStore |= MI.mayStore();
+      }
+
+      // TODO: SIW notes that this could be relaxed when the DS stores are
+      // drained before the end of the loop.
+      if (SIInstrInfo::isDS(MI) && MI.mayStore()) {
+        TrackSimpleDSOpt = false;
+        TrackDSFlushPoint = false;
+      }
+
+      const bool IsDSRead =
+          SIInstrInfo::isDS(MI) && MI.mayLoad() && !MI.mayStore();
+      if (IsDSRead)
+        ++DSReadPosition;
+
+      // Every vector register use (VGPRs and AGPRs).
+      for (const MachineOperand &Op : MI.all_uses()) {
+        if (!TRI.isVectorRegister(MRI, Op.getReg()))
           continue;
-
-        if (isVMEMOrFlatVMEM(TII, MI)) {
-          E.HasVMemLoad |= MI.mayLoad();
-          E.HasVMemStore |= MI.mayStore();
+        for (MCRegUnit RU : TRI.regunits(Op.getReg().asMCReg())) {
+          // A DS read result is used in the same iteration.
+          if (DSReadDefUnits.contains(RU))
+            TrackSimpleDSOpt = false;
+          UpdateDSFlushPoint(RU);
+          E.UsedVectorUnits.insert(RU);
         }
+      }
 
-        // TODO: SIW notes that this could be relaxed when the DS stores are
-        // drained before the end of the loop.
-        if (SIInstrInfo::isDS(MI) && MI.mayStore()) {
-          TrackSimpleDSOpt = false;
-          TrackDSFlushPoint = false;
+      // Units defined by VMEM loads.
+      if (isVMEMOrFlatVMEM(TII, MI) && MI.mayLoad()) {
+        for (const MachineOperand &Op : MI.all_defs()) {
+          for (MCRegUnit RU : TRI.regunits(Op.getReg().asMCReg()))
+            VMemLoadDefUnits.insert(RU);
         }
+      }
 
-        const bool IsDSRead =
-            SIInstrInfo::isDS(MI) && MI.mayLoad() && !MI.mayStore();
-        if (IsDSRead)
-          ++DSReadPosition;
-
-        // Every vector register use (VGPRs and AGPRs).
-        for (const MachineOperand &Op : MI.all_uses()) {
+      // Units defined by DS reads, and overwrites of pending DS read results
+      // by any instruction (flush points).
+      if (IsDSRead || TrackDSFlushPoint) {
+        for (const MachineOperand &Op : MI.all_defs()) {
           if (!TRI.isVectorRegister(MRI, Op.getReg()))
             continue;
           for (MCRegUnit RU : TRI.regunits(Op.getReg().asMCReg())) {
-            // A DS read result is used in the same iteration.
-            if (DSReadDefUnits.contains(RU))
-              TrackSimpleDSOpt = false;
             UpdateDSFlushPoint(RU);
-            E.UsedVectorUnits.insert(RU);
-          }
-        }
-
-        // Units defined by VMEM loads.
-        if (isVMEMOrFlatVMEM(TII, MI) && MI.mayLoad()) {
-          for (const MachineOperand &Op : MI.all_defs()) {
-            for (MCRegUnit RU : TRI.regunits(Op.getReg().asMCReg()))
-              VMemLoadDefUnits.insert(RU);
-          }
-        }
-
-        // Units defined by DS reads, and overwrites of pending DS read results
-        // by any instruction (flush points).
-        if (IsDSRead || TrackDSFlushPoint) {
-          for (const MachineOperand &Op : MI.all_defs()) {
-            if (!TRI.isVectorRegister(MRI, Op.getReg()))
-              continue;
-            for (MCRegUnit RU : TRI.regunits(Op.getReg().asMCReg())) {
-              UpdateDSFlushPoint(RU);
-              if (IsDSRead) {
-                DSReadDefUnits.insert(RU);
-                if (TrackDSFlushPoint)
-                  LastDSReadPosition[RU] = DSReadPosition;
-              }
+            if (IsDSRead) {
+              DSReadDefUnits.insert(RU);
+              if (TrackDSFlushPoint)
+                LastDSReadPosition[RU] = DSReadPosition;
             }
           }
         }
       }
     }
-
-    E.LoadedValueUsedInLoop = any_of(VMemLoadDefUnits, [&](MCRegUnit RU) {
-      return E.UsedVectorUnits.contains(RU);
-    });
-
-    const bool HasUnflushedDSReads = DSReadPosition > LastDSFlushPosition;
-    E.DSFlushCandidate =
-        TrackSimpleDSOpt || (TrackDSFlushPoint && HasUnflushedDSReads);
   }
+
+  E.LoadedValueUsedInLoop = any_of(VMemLoadDefUnits, [&](MCRegUnit RU) {
+    return E.UsedVectorUnits.contains(RU);
+  });
+
+  const bool HasUnflushedDSReads = DSReadPosition > LastDSFlushPosition;
+  E.DSFlushCandidate =
+      TrackSimpleDSOpt || (TrackDSFlushPoint && HasUnflushedDSReads);
 }
 
 //===----------------------------------------------------------------------===//
