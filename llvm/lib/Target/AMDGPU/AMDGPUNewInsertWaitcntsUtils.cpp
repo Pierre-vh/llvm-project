@@ -659,19 +659,21 @@ std::optional<unsigned> AsyncMark::getWaitValue(InstCounterType T,
   return ET.getWaitValue(*CP);
 }
 
-void AsyncMark::mergeFrom(const AsyncMark &Src, const EventTrackerRebaser &RB,
-                          const MachineBasicBlock &Pred) {
-  // Keep the youngest checkpoint: max() of the old pass's scores, absent being
-  // the identity.
+void AsyncMark::mergeFrom(const AsyncMark &Src, const EventTracker &PredET,
+                          const EventTracker &ET) {
+  // Keep the youngest checkpoint (the one with the lowest wait value): max()
+  // of the old pass's scores, absent being the identity.
   for (const std::optional<EventTrackerCheckpoint> &SrcCP : Src.CPs) {
     if (!SrcCP)
       continue;
-    std::optional<EventTrackerCheckpoint> CP = RB.translate(Pred, *SrcCP);
+    std::optional<EventTrackerCheckpoint> CP = ET.rebase(PredET, *SrcCP);
     if (!CP)
       continue;
     std::optional<EventTrackerCheckpoint> &DstCP =
         CPs[getSlot(CP->getCounter())];
-    if (!DstCP || *DstCP < *CP)
+    // Both were just rebased into ET, which was not modified since: both are
+    // live.
+    if (!DstCP || *ET.getWaitValue(*CP) < *ET.getWaitValue(*DstCP))
       DstCP = CP;
   }
 }
@@ -703,26 +705,26 @@ void AsyncMarkState::eraseOldestMarks(unsigned N) {
   Marks.erase(Marks.begin(), Marks.begin() + N);
 }
 
-void AsyncMarkState::join(const EventTrackerRebaser &RB,
-                          ArrayRef<const AsyncMarkState *> Preds) {
-  assert(!is_contained(Preds, this) && "joining into a predecessor");
-  clear();
-
+AsyncMarkState AsyncMarkState::join(const EventTracker &ET,
+                                    ArrayRef<const AsyncMarkState *> Preds,
+                                    ArrayRef<const EventTracker *> PredETs) {
   size_t Size = 0;
   for (const AsyncMarkState *P : Preds)
     Size = std::max(Size, P->Marks.size());
   Size = std::min<size_t>(Size, MaxMarks);
-  Marks.resize(Size);
 
-  for (const AsyncMarkState *P : Preds) {
-    NextMark.mergeFrom(P->NextMark, RB, *P->MBB);
+  AsyncMarkState Joined;
+  Joined.Marks.resize(Size);
+  for (const auto &[P, PredET] : zip_equal(Preds, PredETs)) {
+    Joined.NextMark.mergeFrom(P->NextMark, *PredET, ET);
     // Align by recency, from the back. Marks older than the MaxMarks youngest
     // are dropped.
     ArrayRef<AsyncMark> PredMarks = ArrayRef(P->Marks).take_back(Size);
     const size_t Offset = Size - PredMarks.size();
     for (size_t I = 0; I != PredMarks.size(); ++I)
-      Marks[Offset + I].mergeFrom(PredMarks[I], RB, *P->MBB);
+      Joined.Marks[Offset + I].mergeFrom(PredMarks[I], *PredET, ET);
   }
+  return Joined;
 }
 
 bool AsyncMarkState::equals(const EventTracker &ET, const AsyncMarkState &Other,

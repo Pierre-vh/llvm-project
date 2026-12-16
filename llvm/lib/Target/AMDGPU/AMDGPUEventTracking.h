@@ -18,8 +18,7 @@
 ///   - \ref EventTrackerContext: interns the
 ///     \ref EventTrackerContext::EventInfo of each (MachineInstr, counter).
 ///   - \ref EventTracker: per-MBB state, see its comment for the protocol.
-///   - \ref EventTrackerCheckpoint / \ref EventTrackerRebaser: refer to a
-///     point in a timeline, across joins.
+///   - \ref EventTrackerCheckpoint: refers to a point in a timeline.
 /// Per-counter internals are in \ref et_detail, see
 /// \ref et_detail::InstCounterTracker.
 ///
@@ -32,7 +31,7 @@
 /// efficiently.
 ///
 /// Only persistent records have an identity visible to clients. Non-persistent
-/// records may be compacted away (see \ref EventTracker::exitBlock) and are
+/// records may be compacted away (see \ref EventTracker::finalize) and are
 /// only observable through \ref EventTracker::getWaitValueForYoungest. This
 /// keeps the dataflow lattice bounded, while clients can still opt into
 /// tracking specific instructions.
@@ -55,7 +54,6 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/MC/MCRegister.h"
 #include "llvm/Support/Allocator.h"
-#include <array>
 #include <limits>
 #include <optional>
 
@@ -84,7 +82,7 @@ public:
 
     MachineInstr *MI;
     SingleHWEvent Kind;
-    /// See \ref EventTracker::exitBlock.
+    /// See \ref EventTracker::finalize.
     bool IsPersistent;
     /// How many times the event increments the counter (e.g. an instruction
     /// the hardware issues as several). Never 0. See \ref EventTracker::record.
@@ -371,11 +369,11 @@ public:
   bool widen();
 
   /// Removes the records that are not persistent and fully shadowed by
-  /// younger records (see \ref EventTracker::exitBlock).
+  /// younger records (see \ref EventTracker::finalize).
   void compact();
 
   /// \returns the join of \p Preds, which are trackers of the counter \p IC
-  /// (see \ref EventTracker::enterBlock).
+  /// (see \ref EventTracker::join).
   static InstCounterTracker join(const AMDGPUInstCounter &IC,
                                  ArrayRef<const InstCounterTracker *> Preds);
 
@@ -414,26 +412,30 @@ private:
 } // namespace et_detail
 
 class EventTrackerCheckpoint;
-class EventTrackerRebaser;
 
-/// Pending events of every counter at one point of one MBB, for a reverse
-/// postorder dataflow analysis. Per-counter state lives in
-/// \ref et_detail::InstCounterTracker; this class adds the per-block protocol:
-///   1. \ref enterBlock joins the out-states of the predecessors.
+/// Pending events of every counter at one point of one visit of an MBB, for a
+/// reverse postorder dataflow analysis. Per-counter state lives in
+/// \ref et_detail::InstCounterTracker; this class adds the per-visit protocol:
+///   1. \ref join creates the tracker of a block from the out-states of its
+///      predecessors.
 ///   2. While visiting the MBB in order, \ref record each event and
 ///      \ref drain each wait. Queries can be made at any point.
-///   3. \ref exitBlock compacts the state, which becomes the out-state.
+///   3. \ref finalize turns it into the out-state of the block, which is
+///      immutable.
 ///
-/// Records can only be added or removed between \ref enterBlock and
-/// \ref exitBlock, and only trackers outside of a block (as are new ones) can
-/// be predecessors. When a block is revisited, reuse its tracker (it may be
-/// its own predecessor). Mapping trackers to MBBs is left to the client.
+/// A tracker serves a single visit. When a block is revisited, \ref join a new
+/// one: the previous out-state of the block is one of the predecessors if the
+/// block is its own predecessor. Mapping trackers to MBBs is left to the
+/// client.
 class EventTracker {
   using InstCounterTracker = et_detail::InstCounterTracker;
 
 public:
   using EventInfo = EventTrackerContext::EventInfo;
 
+  /// Creates the out-state of a block that was not visited yet: nothing is
+  /// pending, and the tracker is finalized.
+  ///
   /// \p Ctx provides the \ref EventTrackerContext::EventInfo of the
   /// records. It must outlive the tracker, and be shared by all trackers that
   /// exchange state.
@@ -444,22 +446,20 @@ public:
   EventTracker(EventTrackerContext &Ctx, const MachineBasicBlock &MBB,
                ArrayRef<AMDGPUInstCounter> CounterInfos);
 
-  /// Prepare this EventTracker for iteration through its basic block.
+  /// Creates the tracker of \p MBB at its entry: the join of \p Preds, the
+  /// out-states of its predecessors (one per predecessor, in any order, all
+  /// finalized and created with \p Ctx; asserted). Records of the same
+  /// MachineInstr are collapsed and only the lowest wait value is kept. Counts
+  /// are joined by taking the maximum.
   ///
-  /// Clears the current state and joins the state of the EventTrackers of
-  /// predecessor MBBs. Records of the same MachineInstr are collapsed and only
-  /// the lowest wait value is kept. Counts are joined by taking the maximum.
-  ///
-  /// \param Preds the EventTrackers of the predecessors of the MBB, in any
-  /// order. May contain this EventTracker if the MBB is its own predecessor.
-  /// None of them may be in a block (asserted).
-  /// \returns the rebaser that translates the checkpoints of \p Preds into
-  /// this tracker (see \ref EventTrackerRebaser).
-  /// \pre This tracker is not in a block (asserted).
-  EventTrackerRebaser enterBlock(ArrayRef<const EventTracker *> Preds);
+  /// See the constructor for \p Ctx and \p CounterInfos.
+  static EventTracker join(EventTrackerContext &Ctx,
+                           const MachineBasicBlock &MBB,
+                           ArrayRef<AMDGPUInstCounter> CounterInfos,
+                           ArrayRef<const EventTracker *> Preds);
 
-  /// Ends the visit of the block, which may result in compacting the internal
-  /// state of the tracker to a more efficient state. Only the youngest
+  /// Ends the visit of the block: compacts the state, which becomes the
+  /// out-state of the block and is immutable from then on. Only the youngest
   /// record of each MachineInstr is kept, and only if it is either:
   ///   - Persistent.
   ///   - The youngest non-persistent record of a given Kind or (RU, Kind)
@@ -467,12 +467,17 @@ public:
   /// Only non-persistent records shadow each other: a persistent record never
   /// causes another record to be removed, so removing it later (see
   /// \ref drainIf) never exposes a missing record.
-  /// \pre This tracker is in a block (asserted).
-  void exitBlock();
+  ///
+  /// \p PreviousState is the previous out-state of the same block (asserted),
+  /// if any. When given, the new out-state may be widened against it to reach
+  /// a fixpoint sooner. Pass nullptr where widening is not wanted.
+  /// \returns the number of counters widened.
+  /// \pre This tracker is not finalized (asserted).
+  unsigned finalize(const EventTracker *PreviousState = nullptr);
 
-  /// \returns true if this tracker is between \ref enterBlock and
-  /// \ref exitBlock.
-  bool isInBlock() const { return InBlock; }
+  /// \returns true if this tracker is the out-state of a block (see
+  /// \ref finalize).
+  bool isFinalized() const { return CurStage == Stage::Finalized; }
 
   /// \returns the MachineBasicBlock of this tracker.
   const MachineBasicBlock &getMBB() const { return *MBB; }
@@ -486,7 +491,7 @@ public:
   /// \ref count of \p T grows by it, capped at the limit of \p T.
   ///
   /// \returns the checkpoint of the new event.
-  /// \pre This tracker is in a block (asserted).
+  /// \pre This tracker is not finalized (asserted).
   EventTrackerCheckpoint record(InstCounterType T, MachineInstr &MI);
 
   /// \returns the wait value that guarantees that every event recorded at or
@@ -496,17 +501,12 @@ public:
   /// \p CP must be valid for this tracker (see \ref EventTrackerCheckpoint).
   std::optional<unsigned> getWaitValue(EventTrackerCheckpoint CP) const;
 
-  /// Widens this tracker using \p Old, the previous out-state of the same MBB
-  /// (asserted). This is used to help reach a fixpoint sooner without
-  /// compromising on precision in any noticeable way.
-  ///
-  /// Currently, only counter values can be widened: records are not touched at
-  /// all, so every \ref EventTrackerCheckpoint taken on this tracker remains
-  /// valid.
-  ///
-  /// This is the only mutation allowed outside of a block.
-  /// \returns the number of counters widened.
-  unsigned tryWidening(const EventTracker &Old);
+  /// \returns the checkpoint of this tracker that matches \p PredCP, a
+  /// checkpoint of \p Pred, or std::nullopt if \p PredCP is dead in \p Pred.
+  /// \pre \p Pred is one of the trackers this one was joined from.
+  /// \pre This tracker was not modified since \ref join (asserted).
+  std::optional<EventTrackerCheckpoint>
+  rebase(const EventTracker &Pred, EventTrackerCheckpoint PredCP) const;
 
   /// \returns true if the \ref count of \p T is at its max (the limit of the
   /// counter), and new events do not increment the counter value anymore.
@@ -516,7 +516,7 @@ public:
   /// - The \ref count of \p T is no higher than \p N.
   /// - There are no records in the timeline with a wait value >= \p N.
   /// If \p N = 0, then \p T is no longer in the indeterminate state.
-  /// \pre This tracker is in a block (asserted).
+  /// \pre This tracker is not finalized (asserted).
   void drain(InstCounterType T, unsigned N = 0);
 
   /// Removes every persistent record of \p T matching \p Pred, wherever it is
@@ -526,14 +526,14 @@ public:
   ///
   /// \pre Every removed record has completed on every path where it exists.
   /// The caller is responsible for this: the tracker cannot check it.
-  /// \pre This tracker is in a block (asserted).
+  /// \pre This tracker is not finalized (asserted).
   void drainIf(InstCounterType T, function_ref<bool(const EventInfo &)> Pred);
 
   /// Mark \p T as being indeterminate, which means that we only track a subset
   /// of events.
   /// Sets the \ref count of \p T to its limit, only cleared by a \ref drain 0,
   /// and persists across joins.
-  /// \pre This tracker is in a block (asserted).
+  /// \pre This tracker is not finalized (asserted).
   /// FIXME: I feel like this is a bit of a breach of the separation of
   /// concerns. We don't store OoO bit here but we store indeterminate because
   /// it's arbitrary/easier. Reevaluate that split. Either trim this and
@@ -560,7 +560,7 @@ public:
   bool empty() const;
 
   /// Drain all records of \p T that have a wait value >= the limit of \p T.
-  /// \pre This tracker is in a block (asserted).
+  /// \pre This tracker is not finalized (asserted).
   void drainCappedRecords(InstCounterType T);
 
   /// Visits the persistent records of \p T that are pending (not drained),
@@ -595,7 +595,7 @@ public:
   /// \returns true if \p Other tracks the same state: for every counter, the
   /// same count and the same timeline (records compared by MI, kind and wait
   /// value).
-  /// The tracked MBB and whether the tracker is in a block are not compared.
+  /// The tracked MBB and whether the tracker is finalized are not compared.
   bool isEquivalentTo(const EventTracker &Other) const;
 
   /// Prints a dump of all internal tracking state of this class to the stream
@@ -613,15 +613,9 @@ public:
 #endif
 
 private:
-  /// Reads the frames of the trackers it translates between.
-  friend class EventTrackerRebaser;
-
-  /// \returns the frame of the timeline of \p T, or an empty frame if \p T is
-  /// not tracked.
-  et_detail::TimelineFrame getFrame(InstCounterType T) const;
-
-  /// Sets every counter to the join of the same counter in all of \p Preds.
-  void joinPredecessors(ArrayRef<const EventTracker *> Preds);
+  /// Widens the counters whose count grew since \p PreviousState while their
+  /// timeline did not change. \returns the number of counters widened.
+  unsigned widen(const EventTracker &PreviousState);
 
   /// Never null. A pointer so that trackers stay copy-assignable.
   EventTrackerContext *Ctx;
@@ -632,8 +626,21 @@ private:
   /// untracked. Queries on them see an idle counter, mutations are not allowed.
   InstCounterMap<InstCounterTracker> Counters;
 
-  /// True between \ref enterBlock and \ref exitBlock.
-  bool InBlock = false;
+  /// Where the tracker is in its lifecycle. Only \ref join creates trackers
+  /// that are not finalized.
+  enum class Stage : uint8_t {
+    Initial,   ///< Joined, not modified yet. \ref rebase is allowed.
+    Updated,   ///< Modified since the join.
+    Finalized, ///< Out-state of the block, immutable. See \ref finalize.
+  };
+
+  /// Every mutation goes through here.
+  void markUpdated() {
+    assert(CurStage != Stage::Finalized && "mutating a finalized tracker");
+    CurStage = Stage::Updated;
+  }
+
+  Stage CurStage = Stage::Finalized;
 };
 
 /// An opaque point on the timeline of one counter: the instant at which an
@@ -641,85 +648,21 @@ private:
 /// \ref EventTracker::drain guarantees that every event recorded at or before
 /// it has completed.
 ///
-/// A checkpoint may only be used with the tracker that created it, until that
-/// tracker's next \ref EventTracker::enterBlock. Across a join, it must be
-/// translated with \ref EventTrackerRebaser::translate. Any other use is
-/// undefined behavior.
+/// A checkpoint is only meaningful for the tracker that created it and the
+/// copies of that tracker. Use \ref EventTracker::rebase to carry it into the
+/// tracker of a successor block.
 class EventTrackerCheckpoint {
 public:
   InstCounterType getCounter() const { return T; }
 
-  /// \pre \p Other is of the same counter (asserted) and the same tracker.
-  bool operator==(const EventTrackerCheckpoint &Other) const {
-    assert(T == Other.T && "comparing checkpoints of different counters");
-    return Stamp == Other.Stamp;
-  }
-  bool operator!=(const EventTrackerCheckpoint &Other) const {
-    return !(*this == Other);
-  }
-
-  /// \returns true if this checkpoint is older than \p Other.
-  /// \pre \p Other is of the same counter (asserted) and the same tracker.
-  bool operator<(const EventTrackerCheckpoint &Other) const {
-    assert(T == Other.T && "comparing checkpoints of different counters");
-    return Stamp < Other.Stamp;
-  }
-
 private:
   friend class EventTracker;
-  friend class EventTrackerRebaser;
   EventTrackerCheckpoint(InstCounterType T, et_detail::StampT Stamp)
       : T(T), Stamp(Stamp) {}
 
-  // NOTE: A frame id, stored here and in the tracker and renewed on each
-  // enterBlock, would catch a checkpoint used with the wrong tracker.
   InstCounterType T;
   /// Value of the counter's clock at the checkpoint.
   et_detail::StampT Stamp;
-};
-
-/// Translates \ref EventTrackerCheckpoint "checkpoints" of predecessor
-/// \ref EventTracker "trackers" into checkpoints of the tracker that entered
-/// the block, using the predecessors' frames (see
-/// \ref et_detail::TimelineFrame) captured before the join. Returned by
-/// \ref EventTracker::enterBlock. Owns its data, so it stays valid after the
-/// predecessors change (including when the block is its own predecessor).
-class EventTrackerRebaser {
-public:
-  /// \returns the checkpoint of the entered block's tracker that matches
-  /// \p PredPoint, a checkpoint of the tracker of \p Pred, or std::nullopt
-  /// if \p PredPoint was dead in \p Pred (all its events had completed).
-  ///
-  /// \p PredPoint must be valid for \p Pred's tracker at the time of the
-  /// \ref EventTracker::enterBlock call that filled this rebaser (see
-  /// \ref EventTrackerCheckpoint).
-  std::optional<EventTrackerCheckpoint>
-  translate(const MachineBasicBlock &Pred,
-            EventTrackerCheckpoint PredPoint) const;
-
-private:
-  friend class EventTracker;
-
-  /// Captures the frames of \p Preds. Must be called before the join
-  /// overwrites them.
-  explicit EventTrackerRebaser(ArrayRef<const EventTracker *> Preds);
-
-  /// Captures the clocks of \p ET, the tracker that entered the block, after
-  /// the join. Stamps keep their wait value across the join, whether a counter
-  /// was copied (same clock) or joined (rebased on a new clock).
-  void setNewClocks(const EventTracker &ET);
-
-  /// The frame of every counter of one predecessor, before the join.
-  struct PredFrame {
-    int MBBNumber = -1;
-    std::array<et_detail::TimelineFrame, NUM_INST_CNTS> Counters;
-  };
-
-  /// Sorted by \ref PredFrame::MBBNumber, one per predecessor.
-  SmallVector<PredFrame, 2> PredFrames;
-
-  /// Clock of each counter of the entered block's tracker, after the join.
-  std::array<et_detail::StampT, NUM_INST_CNTS> NewClocks = {};
 };
 
 } // namespace AMDGPU

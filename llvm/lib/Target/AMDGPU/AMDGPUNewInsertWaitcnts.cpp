@@ -62,9 +62,26 @@ struct PassOptions {
 };
 
 struct State {
+  /// Creates the out-state of a block that was not visited yet.
   State(EventTrackerContext &Ctx, const MachineBasicBlock &MBB,
         ArrayRef<AMDGPUInstCounter> Counters)
-      : ET(Ctx, MBB, Counters), Async(MBB) {}
+      : ET(Ctx, MBB, Counters) {}
+
+  /// \returns the in-state of \p MBB: the join of \p Preds, the out-states of
+  /// its predecessors.
+  static State join(EventTrackerContext &Ctx, const MachineBasicBlock &MBB,
+                    ArrayRef<AMDGPUInstCounter> Counters,
+                    ArrayRef<const State *> Preds) {
+    SmallVector<const EventTracker *, 4> PredETs;
+    SmallVector<const AsyncMarkState *, 4> PredAsyncMarks;
+    for (const State *P : Preds) {
+      PredETs.push_back(&P->ET);
+      PredAsyncMarks.push_back(&P->Async);
+    }
+    State S(EventTracker::join(Ctx, MBB, Counters, PredETs));
+    S.Async = AsyncMarkState::join(S.ET, PredAsyncMarks, PredETs);
+    return S;
+  }
 
   EventTracker ET;
   AsyncMarkState Async;
@@ -73,6 +90,9 @@ struct State {
     return ET.isEquivalentTo(Other.ET) &&
            Async.equals(ET, Other.Async, Other.ET);
   }
+
+private:
+  explicit State(EventTracker &&ET) : ET(std::move(ET)) {}
 };
 
 class AMDGPUNewInsertWaitcnts {
@@ -117,12 +137,11 @@ private:
   /// \returns true if the MIR changed.
   bool apply(const Solution &Sol);
 
-  /// Walks \p MBB from its in-state (rebuilt from \p Preds, the out-states
-  /// of its predecessors) and leaves its out-state in \p S. Blocks in
-  /// \p ForceDrain are fully drained before their terminator. The wait points
-  /// of \p MBB are appended to \p BS.
+  /// Walks \p MBB from its in-state \p S. On return, \p S is the state at the
+  /// end of the block, not yet finalized. Blocks in \p ForceDrain are fully
+  /// drained before their terminator. The wait points of \p MBB are appended to
+  /// \p BS.
   void walkBlock(MachineBasicBlock &MBB, State &S,
-                 ArrayRef<const State *> Preds,
                  const DenseSet<const MachineBasicBlock *> &ForceDrain,
                  Solution::BasicBlockSolution &BS);
 
@@ -406,23 +425,24 @@ void AMDGPUNewInsertWaitcnts::solve(Solution &Sol) {
   RPOWorklist WL(RPO);
   while (MachineBasicBlock *MBB = WL.pop()) {
     const bool IsRetreating = RPO.getRetreatingBlocks().contains(MBB);
-    // The new out-state is built from scratch, so move the old one out instead
-    // of copying it. If MBB is its own predecessor, its in-state comes from
-    // Old.
-    State &New = OutState(MBB);
-    State Old = std::exchange(New, State(ETCtx, *MBB, InstCounters));
+    // The new state is built separately from the old out-state, which stays
+    // in place until the end of the visit: MBB may be its own predecessor.
+    State &Out = OutState(MBB);
     SmallVector<const State *, 4> Preds;
     for (const MachineBasicBlock *P : MBB->predecessors())
-      Preds.push_back(P == MBB ? &Old : &OutState(P));
+      Preds.push_back(&OutState(P));
+    State New = State::join(ETCtx, *MBB, InstCounters, Preds);
 
     // The last visit always wins, so preemptively clear the solution.
     Solution::BasicBlockSolution &BS = Sol[*MBB];
     BS.clear();
 
-    walkBlock(*MBB, New, Preds, ForceDrain, BS);
+    walkBlock(*MBB, New, ForceDrain, BS);
 
-    if (IsRetreating)
-      NumCounterWidened += New.ET.tryWidening(Old.ET);
+    // Only the sources of retreating edges are widened.
+    NumCounterWidened += New.ET.finalize(IsRetreating ? &Out.ET : nullptr);
+    const bool Changed = !(New == Out);
+    Out = std::move(New);
 
     if (++Visits > TotalVisitBudget && !WillForceDrain) {
       // We exhausted our budget on this function, do the conservatively correct
@@ -438,8 +458,8 @@ void AMDGPUNewInsertWaitcnts::solve(Solution &Sol) {
       WillForceDrain = true;
     }
 
-    // Out state is equal to old state; we are getting closer to a fixpoint.
-    if (New == Old)
+    // The out-state did not change: successors need no revisit.
+    if (!Changed)
       continue;
 
     for (MachineBasicBlock *Succ : MBB->successors()) {
@@ -1115,7 +1135,7 @@ void AMDGPUNewInsertWaitcnts::clearBarrierSCCWrites(State &S,
   // are never compacted away (see
   // WaitcntEventTrackerContext::recordNeedsIdentity), and an older record of
   // any other kind is only compacted away while a younger non-persistent one
-  // of the same kind remains (see EventTracker::exitBlock).
+  // of the same kind remains (see EventTracker::finalize).
   if (!S.ET.hasPending(KM_CNT))
     S.ET.drain(KM_CNT, 0);
 }
@@ -1349,19 +1369,9 @@ unsigned AMDGPUNewInsertWaitcnts::waitFor(const State &S, InstCounterType T,
 }
 
 void AMDGPUNewInsertWaitcnts::walkBlock(
-    MachineBasicBlock &MBB, State &S, ArrayRef<const State *> Preds,
+    MachineBasicBlock &MBB, State &S,
     const DenseSet<const MachineBasicBlock *> &ForceDrain,
     Solution::BasicBlockSolution &BS) {
-  SmallVector<const EventTracker *, 4> PredTrackers;
-  SmallVector<const AsyncMarkState *, 4> PredAsyncMarks;
-  for (const State *P : Preds) {
-    PredTrackers.push_back(&P->ET);
-    PredAsyncMarks.push_back(&P->Async);
-  }
-
-  const EventTrackerRebaser RB = S.ET.enterBlock(PredTrackers);
-  S.Async.join(RB, PredAsyncMarks);
-
   // X_CNT never has both SMEM and VMEM translations pending:
   //  - On a single path, the hardware waits for the translations of one group
   //    before issuing an operation of the other (see recordEvents).
@@ -1525,8 +1535,6 @@ void AMDGPUNewInsertWaitcnts::walkBlock(
            "forced wait after the last instruction is lost");
   }
   assert(!NeedsEntryWait && "entry wait was never placed");
-
-  S.ET.exitBlock();
 }
 
 bool AMDGPUNewInsertWaitcnts::isSafeToDeallocVGPRs(

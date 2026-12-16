@@ -20,6 +20,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/MC/MCRegister.h"
+#include <array>
 
 namespace llvm {
 
@@ -289,7 +290,7 @@ bool shouldUpdateAsyncMark(const SIInstrInfo &TII, const MachineInstr &MI,
 
 /// A snapshot, taken at an ASYNCMARK, of the youngest async operation (see
 /// \ref shouldUpdateAsyncMark) of each counter. Its checkpoints belong to the
-/// EventTracker of the block that holds the mark.
+/// EventTracker of the State that holds the mark.
 class AsyncMark {
 public:
   /// The counters async operations are recorded on.
@@ -304,11 +305,12 @@ public:
   std::optional<unsigned> getWaitValue(InstCounterType T,
                                        const EventTracker &ET) const;
 
-  /// Merges \p Src, the matching mark of predecessor \p Pred, into this mark,
-  /// so that waiting on the result also waits for everything \p Src waits for.
-  /// \p RB translates the checkpoints of \p Pred.
-  void mergeFrom(const AsyncMark &Src, const EventTrackerRebaser &RB,
-                 const MachineBasicBlock &Pred);
+  /// Merges \p Src, the matching mark of a predecessor, into this mark, so
+  /// that waiting on the result also waits for everything \p Src waits for.
+  /// \p PredET is the tracker of \p Src, and \p ET the tracker of this mark,
+  /// just joined from \p PredET (see \ref EventTracker::rebase).
+  void mergeFrom(const AsyncMark &Src, const EventTracker &PredET,
+                 const EventTracker &ET);
 
   /// \returns true if this mark in \p ET and \p Other in \p OtherET require
   /// the same waits.
@@ -337,8 +339,6 @@ public:
   /// MaxAsyncMarks). Straight-line code can push more.
   static constexpr unsigned MaxMarks = 16;
 
-  explicit AsyncMarkState(const MachineBasicBlock &MBB) : MBB(&MBB) {}
-
   /// Records \p CP as the youngest async operation of its counter. It is part
   /// of the next mark.
   void recordAsync(EventTrackerCheckpoint CP) { NextMark.set(CP); }
@@ -356,11 +356,13 @@ public:
   /// Removes the \p N oldest marks.
   void eraseOldestMarks(unsigned N);
 
-  /// Sets this to the join of \p Preds, the states of the predecessors of the
-  /// block, whose checkpoints are translated by \p RB. Port of
-  /// mergeAsyncMarks: keeps at most \ref MaxMarks marks, aligned by recency.
-  void join(const EventTrackerRebaser &RB,
-            ArrayRef<const AsyncMarkState *> Preds);
+  /// \returns the join of \p Preds, the states of the predecessors of a
+  /// block, for \p ET, the tracker of that block just joined from \p PredETs
+  /// (the trackers of \p Preds, in the same order). Port of mergeAsyncMarks:
+  /// keeps at most \ref MaxMarks marks, aligned by recency.
+  static AsyncMarkState join(const EventTracker &ET,
+                             ArrayRef<const AsyncMarkState *> Preds,
+                             ArrayRef<const EventTracker *> PredETs);
 
   /// \returns true if this, with \p ET, and \p Other, with \p OtherET, have
   /// the same number of marks and require the same waits.
@@ -371,9 +373,6 @@ public:
   bool isDead(const EventTracker &ET) const;
 
 private:
-  /// The block of the EventTracker that the checkpoints belong to.
-  const MachineBasicBlock *MBB;
-
   /// The youngest async operation of each counter (the old pass's AsyncScore),
   /// pushed by the next ASYNCMARK.
   AsyncMark NextMark;

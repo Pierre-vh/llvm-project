@@ -444,7 +444,7 @@ void InstCounterTracker::compact() {
   if (Timeline.size() <= 1)
     return;
 
-  // See EventTracker::exitBlock for what is kept. Only non-persistent records
+  // See EventTracker::finalize for what is kept. Only non-persistent records
   // shadow others: a persistent record may be removed out of order later (see
   // drainIf), which must not expose a hole where the records it shadowed used
   // to be.
@@ -650,55 +650,114 @@ EventTracker::EventTracker(EventTrackerContext &Ctx,
     Counters[IC.getType()].IC = &IC;
 }
 
-EventTrackerRebaser
-EventTracker::enterBlock(ArrayRef<const EventTracker *> Preds) {
-  LLVM_DEBUG(dbgs() << "\n[EventTracker] Entering ";
-             MBB->printAsOperand(dbgs()); dbgs() << '\n');
-  assert(Preds.size() == MBB->pred_size() &&
+EventTracker EventTracker::join(EventTrackerContext &Ctx,
+                                const MachineBasicBlock &MBB,
+                                ArrayRef<AMDGPUInstCounter> CounterInfos,
+                                ArrayRef<const EventTracker *> Preds) {
+  LLVM_DEBUG(dbgs() << "\n[EventTracker] Entering "; MBB.printAsOperand(dbgs());
+             dbgs() << '\n');
+  assert(Preds.size() == MBB.pred_size() &&
          "Expected one tracker per predecessor");
-  assert(!InBlock && "entering a block twice without exiting it");
-  // Predecessors must have exited their block, so their timelines are
-  // compacted. This is only to keep joins cheap: correctness and termination
-  // don't depend on it.
-  assert(none_of(Preds, [](const EventTracker *P) { return P->InBlock; }) &&
-         "joining from a tracker that is still in its block");
-  assert(all_of(Preds, [&](const EventTracker *P) { return P->Ctx == Ctx; }) &&
+  // Out-states are compacted. This is only to keep joins cheap: correctness
+  // and termination don't depend on it.
+  assert(
+      all_of(Preds, [](const EventTracker *P) { return P->isFinalized(); }) &&
+      "joining from a tracker that is not finalized");
+  assert(all_of(Preds, [&](const EventTracker *P) { return P->Ctx == &Ctx; }) &&
          "joining from a tracker with another context");
-  // Capture the frames of the predecessors before the join overwrites them:
-  // this tracker may be one of them.
-  EventTrackerRebaser RB(Preds);
-  joinPredecessors(Preds);
-  RB.setNewClocks(*this);
-  InBlock = true;
-  return RB;
+
+  LLVM_DEBUG(if (!Preds.empty()) {
+    dbgs() << "[EventTracker] Joining predecessors:\n";
+    for (const EventTracker *Pred : Preds)
+      Pred->print(dbgs(), /*IgnoreEmpty=*/true, /*Indent=*/2);
+  });
+
+  EventTracker ET(Ctx, MBB, CounterInfos);
+  ET.CurStage = Stage::Initial;
+  for (InstCounterTracker &Counter : ET.Counters) {
+    const InstCounterType T = Counter.IC->getType();
+
+    // Fast path: with a single predecessor, the joined state is the state of
+    // the predecessor. Its timeline is compacted, so it has at most one record
+    // per MachineInstr and there is nothing to collapse.
+    if (Preds.size() == 1) {
+      const InstCounterTracker &SinglePred = Preds.front()->Counters[T];
+      assert(SinglePred.IC == Counter.IC);
+      Counter = SinglePred;
+      continue;
+    }
+
+    SmallVector<const InstCounterTracker *, 4> PredCounters;
+    PredCounters.reserve(Preds.size());
+    for (const EventTracker *Pred : Preds)
+      PredCounters.push_back(&Pred->Counters[T]);
+    Counter = InstCounterTracker::join(*Counter.IC, PredCounters);
+  }
+
+#ifdef EXPENSIVE_CHECKS
+  ET.verify();
+#endif
+
+  LLVM_DEBUG(if (!Preds.empty()) {
+    dbgs() << "[EventTracker] State after join:\n";
+    ET.print(dbgs(), /*IgnoreEmpty=*/true, /*Indent=*/2);
+  });
+  return ET;
 }
 
-void EventTracker::exitBlock() {
-  assert(InBlock && "exiting a block that was not entered");
+unsigned EventTracker::finalize(const EventTracker *PreviousState) {
+  assert(!isFinalized() && "finalizing a tracker twice");
   LLVM_DEBUG(dbgs() << "[EventTracker] Exiting "; MBB->printAsOperand(dbgs());
              dbgs() << '\n');
-  // Not in the block anymore before compacting, so that the verifier checks
-  // the invariants of compacted timelines.
-  InBlock = false;
+  CurStage = Stage::Finalized;
   for (InstCounterTracker &Counter : Counters)
     Counter.compact();
+
+  // Widening compares timelines with PreviousState, which is compacted: it
+  // has to come after compaction.
+  const unsigned NumWidened = PreviousState ? widen(*PreviousState) : 0;
 
 #ifdef EXPENSIVE_CHECKS
   verify();
 #endif
   // TODO: Free the caches in release builds ? The verifier can use them
   //       in debug builds, but in release builds nothing needs them.
+  return NumWidened;
 }
 
-et_detail::TimelineFrame EventTracker::getFrame(InstCounterType T) const {
-  const InstCounterTracker *Counter = Counters.getOrNull(T);
-  return Counter ? Counter->getTimeline().getFrame()
-                 : et_detail::TimelineFrame();
+unsigned EventTracker::widen(const EventTracker &PreviousState) {
+  assert(MBB == PreviousState.MBB &&
+         "widening against the state of another MBB");
+  assert(Ctx == PreviousState.Ctx &&
+         "widening against a tracker with another context");
+  assert(PreviousState.isFinalized() &&
+         "widening against a tracker that is not finalized");
+  assert(Counters.size() == PreviousState.Counters.size());
+
+  // NOTE: Only counts are widened. We COULD also widen the records (e.g. age
+  // records whose wait values keep growing across visits straight to the cap,
+  // detect patterns that repeat every iteration, etc.), but that's hard to do
+  // efficiently, and stamps would then shift: every EventTrackerCheckpoint
+  // taken on this tracker would have to be rebased by its owner. It's a bigger
+  // piece of work that can be done, but needs justification.
+  unsigned NumWidened = 0;
+  for (const auto &[Counter, OldCounter] :
+       zip_equal(Counters, PreviousState.Counters)) {
+    assert(Counter.IC == OldCounter.IC &&
+           "widening trackers with different counters");
+    // Only the count grew: widen it to the limit.
+    if (OldCounter.getCount() < Counter.getCount() &&
+        Counter.getTimeline().isEquivalentTo(OldCounter.getTimeline())) {
+      if (Counter.widen())
+        ++NumWidened;
+    }
+  }
+  return NumWidened;
 }
 
 EventTrackerCheckpoint EventTracker::record(InstCounterType T,
                                             MachineInstr &MI) {
-  assert(InBlock && "mutating a tracker outside of a block");
+  markUpdated();
   InstCounterTracker &Counter = Counters[T];
   const EventInfo *Info = Ctx->getOrCreate(&MI, *Counter.IC);
   LLVM_DEBUG(dbgs() << "[EventTracker] Recording " << Info->Kind << " on "
@@ -724,41 +783,26 @@ EventTracker::getWaitValue(EventTrackerCheckpoint CP) const {
   return Frame.getWaitValue(CP.Stamp);
 }
 
-unsigned EventTracker::tryWidening(const EventTracker &Old) {
-  assert(MBB == Old.MBB && "widening against the state of another MBB");
-  assert(Ctx == Old.Ctx && "widening against a tracker with another context");
-  assert(Counters.size() == Old.Counters.size());
-
-  // NOTE: Only counts are widened. We COULD also widen the records (e.g. age
-  // records whose wait values keep growing across visits straight to the cap,
-  // detect patterns that repeat every iteration, etc.), but that's hard to do
-  // efficiently, and stamps would then shift and every outstanding
-  // EventTrackerCheckpoint taken on this tracker would silently become stale.
-  // Doing so requires a mechanism to rebase all checkpoints, and likely a frame
-  // ID stored in each checkpoint so that misuse of a stale one can be detected
-  // (asserted) instead of producing subtly wrong wait values. It's a bigger
-  // piece of work that can be done, but needs justification.
-  unsigned NumWidened = 0;
-  for (const auto &[Counter, OldCounter] : zip_equal(Counters, Old.Counters)) {
-    assert(Counter.IC == OldCounter.IC &&
-           "widening trackers with different counters");
-    // Only the count grew: widen it to the limit.
-    if (OldCounter.getCount() < Counter.getCount() &&
-        Counter.getTimeline().isEquivalentTo(OldCounter.getTimeline())) {
-      if (Counter.widen())
-        ++NumWidened;
-    }
-  }
-
-#ifdef EXPENSIVE_CHECKS
-  verify();
-#endif
-
-  return NumWidened;
+std::optional<EventTrackerCheckpoint>
+EventTracker::rebase(const EventTracker &Pred,
+                     EventTrackerCheckpoint PredCP) const {
+  assert(CurStage == Stage::Initial &&
+         "rebasing into a tracker modified since its join");
+  assert(Pred.isFinalized() && "rebasing from a tracker that is not finalized");
+  assert(Pred.Ctx == Ctx && "rebasing from a tracker with another context");
+  const InstCounterType T = PredCP.T;
+  const TimelineFrame &PredFrame = Pred.Counters[T].getTimeline().getFrame();
+  // A join preserves the wait values of its predecessors' stamps, and nothing
+  // was recorded since: the clock is still the one of the join.
+  const std::optional<StampT> S = PredFrame.rebase(
+      PredCP.Stamp, Counters[T].getTimeline().getFrame().getClock());
+  if (!S)
+    return std::nullopt;
+  return EventTrackerCheckpoint(T, *S);
 }
 
 void EventTracker::drain(InstCounterType T, unsigned N) {
-  assert(InBlock && "mutating a tracker outside of a block");
+  markUpdated();
   LLVM_DEBUG(dbgs() << "[EventTracker] Drain " << getInstCounterName(T)
                     << " at " << N << '\n');
   Counters[T].drain(N);
@@ -770,7 +814,7 @@ void EventTracker::drain(InstCounterType T, unsigned N) {
 
 void EventTracker::drainIf(InstCounterType T,
                            function_ref<bool(const EventInfo &)> Pred) {
-  assert(InBlock && "mutating a tracker outside of a block");
+  markUpdated();
   Counters[T].drainIf(Pred);
 
 #ifdef EXPENSIVE_CHECKS
@@ -779,7 +823,7 @@ void EventTracker::drainIf(InstCounterType T,
 }
 
 void EventTracker::markIndeterminate(InstCounterType T) {
-  assert(InBlock && "mutating a tracker outside of a block");
+  markUpdated();
   InstCounterTracker &Counter = Counters[T];
   LLVM_DEBUG(dbgs() << "[EventTracker] Marking as indeterminate: "
                     << Counter.IC->getName() << "\n");
@@ -819,7 +863,7 @@ bool EventTracker::empty() const {
 }
 
 void EventTracker::drainCappedRecords(InstCounterType T) {
-  assert(InBlock && "mutating a tracker outside of a block");
+  markUpdated();
   Counters[T].drainCappedRecords();
 }
 
@@ -845,9 +889,9 @@ void EventTracker::verify() const {
   if (!MBB)
     llvm_unreachable("EventTracker has no MBB!");
 
-  // Outside of a block, the timelines are compacted.
+  // Out-states are compacted.
   for (const InstCounterTracker &Counter : Counters)
-    Counter.verify(/*IsCompacted=*/!InBlock);
+    Counter.verify(/*IsCompacted=*/isFinalized());
 }
 #endif
 
@@ -879,93 +923,6 @@ LLVM_DUMP_METHOD void EventTracker::dump() const {
   dbgs() << '\n';
 }
 #endif
-
-void EventTracker::joinPredecessors(ArrayRef<const EventTracker *> Preds) {
-  LLVM_DEBUG(if (!Preds.empty()) {
-    dbgs() << "[EventTracker] Joining predecessors:\n";
-    for (const EventTracker *Pred : Preds) {
-      Pred->print(dbgs(), /*IgnoreEmpty=*/true, /*Indent=*/2);
-    }
-  });
-
-  for (InstCounterTracker &Counter : Counters) {
-    const InstCounterType T = Counter.IC->getType();
-
-    // Fast path: with a single predecessor, the joined state is the state of
-    // the predecessor. Its timeline is compacted, so it has at most one record
-    // per MachineInstr and there is nothing to collapse.
-    if (Preds.size() == 1) {
-      const InstCounterTracker &SinglePred = Preds.front()->Counters[T];
-      assert(SinglePred.IC == Counter.IC);
-      // Only false if this tracker is its own predecessor (allowed by
-      // enterBlock).
-      if (&SinglePred != &Counter)
-        Counter = SinglePred;
-      continue;
-    }
-
-    SmallVector<const InstCounterTracker *, 4> PredCounters;
-    PredCounters.reserve(Preds.size());
-    for (const EventTracker *Pred : Preds)
-      PredCounters.push_back(&Pred->Counters[T]);
-    Counter = InstCounterTracker::join(*Counter.IC, PredCounters);
-  }
-
-#ifdef EXPENSIVE_CHECKS
-  verify();
-#endif
-
-  LLVM_DEBUG(if (!Preds.empty()) {
-    dbgs() << "[EventTracker] State after join:\n";
-    print(dbgs(), /*IgnoreEmpty=*/true, /*Indent=*/2);
-  });
-}
-
-//===----------------------------------------------------------------------===//
-// EventTrackerRebaser
-//===----------------------------------------------------------------------===//
-
-EventTrackerRebaser::EventTrackerRebaser(ArrayRef<const EventTracker *> Preds) {
-  const auto ByNumber = [](const EventTracker *A, const EventTracker *B) {
-    return A->getMBB().getNumber() < B->getMBB().getNumber();
-  };
-  const auto SameMBB = [](const EventTracker *A, const EventTracker *B) {
-    return &A->getMBB() == &B->getMBB();
-  };
-
-  // Sort by block number for translate. A predecessor may be listed twice.
-  SmallVector<const EventTracker *, 4> Sorted(Preds);
-  sort(Sorted, ByNumber);
-  Sorted.erase(unique(Sorted, SameMBB), Sorted.end());
-
-  for (const EventTracker *Pred : Sorted) {
-    PredFrame &Frame = PredFrames.emplace_back();
-    Frame.MBBNumber = Pred->getMBB().getNumber();
-    for (InstCounterType T : inst_counter_types())
-      Frame.Counters[T] = Pred->getFrame(T);
-  }
-}
-
-void EventTrackerRebaser::setNewClocks(const EventTracker &ET) {
-  for (InstCounterType T : inst_counter_types())
-    NewClocks[T] = ET.getFrame(T).getClock();
-}
-
-std::optional<EventTrackerCheckpoint>
-EventTrackerRebaser::translate(const MachineBasicBlock &Pred,
-                               EventTrackerCheckpoint PredPoint) const {
-  const int Number = Pred.getNumber();
-  const auto *It =
-      lower_bound(PredFrames, Number,
-                  [](const PredFrame &F, int N) { return F.MBBNumber < N; });
-  assert(It != PredFrames.end() && It->MBBNumber == Number &&
-         "not a predecessor of the entered block");
-  const std::optional<StampT> S =
-      It->Counters[PredPoint.T].rebase(PredPoint.Stamp, NewClocks[PredPoint.T]);
-  if (!S)
-    return std::nullopt;
-  return EventTrackerCheckpoint(PredPoint.T, *S);
-}
 
 } // namespace AMDGPU
 
