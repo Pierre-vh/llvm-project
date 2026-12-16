@@ -7,85 +7,35 @@
 //===----------------------------------------------------------------------===//
 //
 /// \file
-/// Minimal API to track in-flight events that increment hardware instruction
-/// counters (\ref InstCounterType, e.g. LOAD_CNT, DS_CNT). Intended as a
-/// building block for waitcnt insertion: it tracks which events are
-/// outstanding and how far back they are, but does not directly compute waits.
+/// Tracks the pending events of hardware instruction counters
+/// (\ref InstCounterType) during a dataflow analysis, as a building block for
+/// waitcnt insertion. It knows which events are pending and their wait value,
+/// but does not compute waits. The wait value of an event is the largest N such
+/// that waiting for its counter to reach N or lower guarantees that the event
+/// has completed.
 ///
-///   - \ref CounterInfo: constant per-counter description (events, limit).
-///   - \ref EventTrackerContext::RecordData: the event of a MachineInstr on a
-///     counter: its kind (\ref SingleHWEvent) and the register units that
-///     depend on its completion (e.g. written by a load, read by an export).
-///     Each record in flight also has a wait value: the largest N such that
-///     waiting for the counter to reach N or lower guarantees that the event
-///     has completed.
-///   - \ref EventTracker: per-MBB state; for each counter, a count and a
-///     timeline of records sorted by descending wait value.
-///     Driven by the client during an RPO dataflow analysis:
-///     \ref EventTracker::enterBlock merges predecessor state,
-///     \ref EventTracker::record appends new events (which implicitly ages
-///     all pre-existing events), \ref EventTracker::drain removes events
-///     that are guaranteed to have completed after a wait, and
-///     \ref EventTracker::exitBlock compacts the timeline.
+/// Entry points:
+///   - \ref EventTrackerContext: interns the
+///     \ref EventTrackerContext::EventInfo of each (MachineInstr, counter).
+///   - \ref EventTracker: per-MBB state, see its comment for the protocol.
+///   - \ref EventTrackerCheckpoint / \ref EventTrackerRebaser: refer to a
+///     point in a timeline, across joins.
+/// Per-counter internals are in \ref et_detail, see
+/// \ref et_detail::InstCounterTracker.
 ///
-/// Wait values are not stored directly. Each counter has a monotonic clock
-/// that advances by the increment of each recorded event, and each record
-/// stores the clock value at which it was recorded (its stamp). The wait value
-/// of a record is `Clock - Stamp`, which makes \ref EventTracker::record O(1).
+/// Scope: the tracker only answers "what must I wait for on counter T so that
+/// register unit R, or event kind K, is safe" (see
+/// \ref EventTracker::getWaitValueForYoungest). Anything else (alias analysis,
+/// LDS DMA, flat quirks, ...) belongs in client helpers built on these queries
+/// or on the persistent records (see \ref EventTracker::findPersistentRecord).
+/// Do not add state here unless it is needed to answer such queries
+/// efficiently.
 ///
-/// The timeline is the single source of truth. Each counter also caches,
-/// derived from its timeline, the stamp of the youngest record of each
-/// (register unit, kind) pair, of each register unit (any kind), and of each
-/// kind, so that every \ref EventTracker::getWaitValueForYoungest query and
-/// \ref EventTracker::getPendingEvents is a lookup.
-///
-/// Compaction (see \ref EventTracker::exitBlock) removes the non-persistent
-/// records that are shadowed by younger non-persistent records on all their
-/// (register unit, kind) pairs and their kind. Persistent records never
-/// shadow others, so they can be removed out of order (see
-/// \ref EventTracker::drainIf) without losing track of older records.
-///
-/// This is a low-level API. It can be used directly for trivial waitcnt
-/// calculation (e.g. wait on a specific MI), but the typical usage is for
-/// clients to build helpers on top of it that combine the timeline with
-/// additional information (e.g. alias analysis, subtarget-specific behavior)
-/// to compute more precise waits.
-///
-/// Scope: the tracker only answers questions of the form "what must I wait for
-/// on counter T so that register unit R, or event kind K, is safe" (see
-/// \ref EventTracker::getWaitValueForYoungest). Anything else (memory
-/// dependencies through alias analysis, LDS DMA, flat quirks, in-order VGPR
-/// writes, ...) belongs in client helpers built on top of these queries, or
-/// that visit the persistent records (see
-/// \ref EventTracker::findPersistentRecord). Keep it that way: new kinds of
-/// state should not be added here unless they are needed to answer such
-/// questions efficiently.
-///
-/// Non-persistent records are never visible to clients: they may be shadowed
-/// by younger records and removed (see \ref EventTracker::exitBlock), so
-/// their identity is meaningless. Only their kind and register units matter,
-/// and those are only observable through
-/// \ref EventTracker::getWaitValueForYoungest.
-/// This is a deliberate choice, not a limitation of the tracker itself.
-/// To keep the dataflow lattice reasonably bounded, we cannot track a
-/// potentially infinite amount of instructions. Thus, common queries are
-/// reduced to a simple map lookup, but we still allow clients to opt into
-/// tracking specific instructions as needed.
-///
-/// TODO For Long Term:
-///   - Fix the `Counter` array, it's really not ideal. Find a cleaner way to
-///     store the counters, handling holes in the AMDGPUCounterInfo map.
-///     Possibilities are:
-///       - Avoid holes entirely (not nice)
-///       - Always reason with AMDGPUInstCounterInfo& instead of what we have
-///         now (part one, part other)
-///         Maybe in that case require the tracker to pass a MachineFunctionInfo
-///         or some kind of context object to enforce we always pass the right
-///         AMDGPUInstCounterInfo ptrs?
-///       - Keep vector dense, linear scan to find T
-///         - Tricky, handle differences in IC
-///       - Use unique_ptr in vector so holes don't matter
-///         - Need deep copy op which is ugly.
+/// Only persistent records have an identity visible to clients. Non-persistent
+/// records may be compacted away (see \ref EventTracker::exitBlock) and are
+/// only observable through \ref EventTracker::getWaitValueForYoungest. This
+/// keeps the dataflow lattice bounded, while clients can still opt into
+/// tracking specific instructions.
 ///
 /// Current short term FIXMEs to do:
 ///   - Improve API a bit:
@@ -103,10 +53,10 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/iterator_range.h"
 #include "llvm/MC/MCRegister.h"
 #include "llvm/Support/Allocator.h"
 #include <array>
+#include <limits>
 #include <optional>
 
 namespace llvm {
@@ -115,9 +65,9 @@ class MachineBasicBlock;
 
 namespace AMDGPU {
 
-/// Owns the \ref RecordData of every (MachineInstr, InstCounterType) pair seen
+/// Owns the \ref EventInfo of every (MachineInstr, InstCounterType) pair seen
 /// by the \ref EventTracker "EventTrackers" of a MachineFunction, so that
-/// records can be referred to by pointer and compared by identity.
+/// events can be referred to by pointer and compared by identity.
 ///
 /// Clients derive from this class and implement \ref compute. All trackers
 /// that exchange state (joins, widening, equivalence) must share the same
@@ -126,11 +76,11 @@ class EventTrackerContext {
 public:
   /// Information about the event of a MachineInstr on one counter. Unique per
   /// (MachineInstr, InstCounterType) pair within a context.
-  struct RecordData {
+  struct EventInfo {
     /// Copies \p RUs (sorted and unique) into the allocator of \p Ctx.
-    RecordData(EventTrackerContext &Ctx, MachineInstr *MI, SingleHWEvent Kind,
-               bool IsPersistent, ArrayRef<MCRegUnit> RUs,
-               uint8_t Increment = 1);
+    EventInfo(EventTrackerContext &Ctx, MachineInstr *MI, SingleHWEvent Kind,
+              bool IsPersistent, ArrayRef<MCRegUnit> RUs,
+              uint8_t Increment = 1);
 
     MachineInstr *MI;
     SingleHWEvent Kind;
@@ -139,11 +89,11 @@ public:
     /// How many times the event increments the counter (e.g. an instruction
     /// the hardware issues as several). Never 0. See \ref EventTracker::record.
     uint8_t Increment;
-    /// Creation index of this RecordData, unique within its context. Set by
+    /// Creation index of this EventInfo, unique within its context. Set by
     /// \ref EventTrackerContext::getOrCreate. Used as a deterministic
     /// tie-breaker when ordering records.
     unsigned Ord = 0;
-    /// Sorted and unique register units that depend on this record's event.
+    /// Sorted and unique register units that depend on this event.
     /// TODO?: We could use trailing objects for these but it's a bit overkill
     /// maybe?
     ArrayRef<MCRegUnit> RUs;
@@ -154,172 +104,337 @@ public:
   EventTrackerContext &operator=(const EventTrackerContext &) = delete;
   virtual ~EventTrackerContext();
 
-  /// \returns the unique RecordData of \p MI on the counter of \p IC,
+  /// \returns the unique EventInfo of \p MI on the counter of \p IC,
   /// computing it with \ref compute on first use.
-  const RecordData *getOrCreate(MachineInstr *MI, const AMDGPUInstCounter &IC);
+  const EventInfo *getOrCreate(MachineInstr *MI, const AMDGPUInstCounter &IC);
 
-  /// Pre-sizes the context for \p NumRecords records, to avoid growing it
-  /// one record at a time.
-  void reserve(unsigned NumRecords) { Records.reserve(NumRecords); }
+  /// Pre-sizes the context for \p NumEvents events, to avoid growing it
+  /// one event at a time.
+  void reserve(unsigned NumEvents) { Events.reserve(NumEvents); }
 
 protected:
-  /// Compute the \ref RecordData of a MachineInstr \p MI for a given counter
+  /// Compute the \ref EventInfo of a MachineInstr \p MI for a given counter
   /// \p IC. Called only on cache misses. Must be constructed with this
   /// context so that its register units are owned by it.
-  virtual RecordData compute(MachineInstr *MI, const AMDGPUInstCounter &IC) = 0;
+  virtual EventInfo compute(MachineInstr *MI, const AMDGPUInstCounter &IC) = 0;
 
 private:
   using KeyT = std::pair<MachineInstr *, InstCounterType>;
-  DenseMap<KeyT, const RecordData *> Records;
+  DenseMap<KeyT, const EventInfo *> Events;
   BumpPtrAllocator Alloc;
   unsigned NextOrd = 0;
 };
 
 namespace et_detail {
 
-/// Storage structure for individual records of events in the EventTracker.
-struct TimelineEntry {
-  const EventTrackerContext::RecordData *Data = nullptr;
+using EventInfo = EventTrackerContext::EventInfo;
 
-  /// Value of the owning \ref CounterData::Clock when this record was
-  /// inserted. Only meaningful relative to that clock: see
-  /// \ref CounterData::waitOf.
-  uint32_t Stamp = 0;
+/// Value of the clock of a \ref TimelineFrame at some instant.
+using StampT = uint32_t;
+
+/// The reference frame of the stamps of one \ref InstCounterTimeline: a
+/// monotonic clock and a watermark. A stamp S is live iff S > Watermark, and
+/// its wait value is Clock - S. Stamps are only meaningful within their frame;
+/// use \ref rebase to move them into another one (e.g. across a join).
+class TimelineFrame {
+public:
+  TimelineFrame() = default;
+
+  /// \returns a frame without dead stamps, in which live stamps can have any
+  /// wait value below \p Span.
+  static TimelineFrame forSpan(uint32_t Span) {
+    return TimelineFrame(/*Clock=*/Span, /*Watermark=*/0);
+  }
+
+  StampT getClock() const { return Clock; }
+  StampT getWatermark() const { return Watermark; }
+
+  /// \returns the wait value of \p S, which must belong to this frame.
+  uint32_t getWaitValue(StampT S) const {
+    assert(S <= Clock && "stamp is ahead of the clock");
+    return Clock - S;
+  }
+
+  /// \returns true if events recorded at \p S may still be pending.
+  bool isLive(StampT S) const { return S > Watermark; }
+
+  /// \returns the largest wait value a live stamp can have, plus one.
+  uint32_t getSpan() const {
+    assert(Watermark <= Clock);
+    return Clock - Watermark;
+  }
+
+  /// Advances the clock by \p Increment, which ages every stamp by as much.
+  void tick(unsigned Increment) {
+    assert(Clock <= std::numeric_limits<StampT>::max() - Increment &&
+           "Clock overflow");
+    Clock += Increment;
+  }
+
+  /// Marks every stamp with a wait value >= \p N as dead. The clock keeps
+  /// running so stamps taken before the drain stay comparable to later ones.
+  void drain(unsigned N);
+
+  /// \returns the stamp with the same wait value as \p S in a frame of clock
+  /// \p NewClock, or std::nullopt if \p S is dead in this frame.
+  /// \pre \p NewClock is at least the span of this frame (asserted).
+  std::optional<StampT> rebase(StampT S, StampT NewClock) const;
+
+#if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
+  void verify(function_ref<void()> OnError) const;
+#endif
+
+private:
+  TimelineFrame(StampT Clock, StampT Watermark)
+      : Clock(Clock), Watermark(Watermark) {}
+
+  /// Incremented by the increment of each recorded event. Unlike the count of
+  /// the counter, it is not clamped by drains or widened, so wait values can
+  /// be derived from it.
+  StampT Clock = 0;
+
+  /// Raised by \ref drain. Invariant: `Watermark <= Clock`.
+  StampT Watermark = 0;
 };
 
-/// Storage structure for all information pertaining to one InstCounterType in
-/// EventTracker.
-struct CounterData {
-  /// Key of the \ref TimelineCache::YoungestByRegUnit cache: a register unit,
-  /// of a given kind or of any kind. Kind-only lookups do not use this key (see
-  /// \ref TimelineCache::YoungestByKind).
+/// One occurrence of an event on an \ref InstCounterTimeline.
+struct TimelineRecord {
+  const EventInfo *Info = nullptr;
+
+  /// Clock of the owning timeline's \ref TimelineFrame when this record was
+  /// appended.
+  StampT Stamp = 0;
+
+  /// Orders records of the same timeline oldest first (ascending stamp, i.e.
+  /// descending wait value). Ties are broken by \ref EventInfo::Ord.
+  static bool compare(const TimelineRecord &A, const TimelineRecord &B);
+};
+
+/// The pending \ref TimelineRecord "records" of one counter, sorted oldest
+/// first, with the \ref TimelineFrame their stamps belong to. Every record is
+/// live in that frame. It does not interpret records: callers decide what to
+/// erase.
+class InstCounterTimeline {
+public:
+  const TimelineFrame &getFrame() const { return Frame; }
+  ArrayRef<TimelineRecord> getRecords() const { return Records; }
+  bool empty() const { return Records.empty(); }
+  unsigned size() const { return Records.size(); }
+
+  /// \returns the wait value of \p R, which must belong to this timeline.
+  uint32_t getWaitValue(const TimelineRecord &R) const {
+    return Frame.getWaitValue(R.Stamp);
+  }
+
+  /// Appends a record of \p Info, which starts at a wait value of 0. Every
+  /// pre-existing record ages by the increment of \p Info.
+  /// \returns the stamp of the new record.
+  StampT append(const EventInfo &Info);
+
+  /// \returns the number of records with a wait value >= \p N. They are the
+  /// oldest ones, see \ref eraseOldest.
+  unsigned countWaitValuesAtLeast(unsigned N) const;
+
+  /// Marks every stamp with a wait value >= \p N as dead (see
+  /// \ref TimelineFrame::drain) and erases the records that are no longer
+  /// live. If there are any, \p BeforeErase receives them (oldest first)
+  /// while they are still in the timeline.
+  void drain(unsigned N,
+             function_ref<void(ArrayRef<TimelineRecord> Dead)> BeforeErase);
+
+  /// Erases the oldest \p N records. Their stamps stay live.
+  void eraseOldest(unsigned N);
+
+  /// Erases the records matching \p Pred, which visits them youngest first.
+  /// The remaining records stay sorted.
+  /// \returns the number of records erased.
+  template <typename PredT> unsigned eraseIf(PredT Pred) {
+    auto It = remove_if(reverse(Records), Pred);
+    const unsigned NumErased = std::distance(Records.begin(), It.base());
+    Records.erase(Records.begin(), It.base());
+    return NumErased;
+  }
+
+  /// \returns the join of \p Preds: records of the same EventInfo are
+  /// collapsed into one with the lowest wait value across \p Preds (the most
+  /// conservative one), on a fresh frame into which every live stamp of
+  /// \p Preds can be rebased (see \ref TimelineFrame::rebase).
+  static InstCounterTimeline join(ArrayRef<const InstCounterTimeline *> Preds);
+
+  /// \returns true if \p Other has the same records (EventInfo and wait
+  /// value) in the same order. The frames may differ.
+  bool isEquivalentTo(const InstCounterTimeline &Other) const;
+
+  /// Prints \p R, which must belong to this timeline.
+  void printRecord(raw_ostream &OS, const TimelineRecord &R) const;
+
+  /// Prints every record, one per line.
+  void print(raw_ostream &OS, unsigned Indent = 0) const;
+
+#if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
+  void verify(function_ref<void()> OnError) const;
+#endif
+
+private:
+  TimelineFrame Frame;
+
+  /// Sorted by \ref TimelineRecord::compare.
+  SmallVector<TimelineRecord, 8> Records;
+};
+
+/// Lookup tables derived from an \ref InstCounterTimeline, which turn
+/// "youngest matching record" queries into map lookups.
+/// This is passive: it does not observe the timeline. Whoever mutates the
+/// timeline is responsible for updating the cache.
+class InstCounterQueryCache {
+public:
+  /// A register unit, of a given kind or of any kind.
   using RegUnitEventKey = uint32_t;
 
   /// \returns the key of the records that have the register unit \p RU, and
   /// are of kind \p K if set (else of any kind).
-  static RegUnitEventKey
-  getRegUnitEventKey(MCRegUnit RU,
-                     std::optional<SingleHWEvent> K = std::nullopt);
+  static RegUnitEventKey makeKey(MCRegUnit RU,
+                                 std::optional<SingleHWEvent> K = std::nullopt);
 
-  /// Lookup tables derived from a timeline (see \ref computeCache). Each one
-  /// only contains keys of records in the timeline.
-  struct TimelineCache {
-    /// Stamp of the youngest record that has a given register unit, of a given
-    /// kind or of any kind (see \ref getRegUnitEventKey). Only used for
-    /// queries with register units.
-    DenseMap<RegUnitEventKey, uint32_t> YoungestByRegUnit;
+  /// Creates the cache of an empty timeline.
+  InstCounterQueryCache() = default;
 
-    /// Stamp of the youngest record of each kind.
-    SmallDenseMap<SingleHWEvent, uint32_t, 4> YoungestByKind;
+  /// Creates the cache of \p Records, which must be sorted.
+  explicit InstCounterQueryCache(ArrayRef<TimelineRecord> Records);
 
-    /// Kinds of the records: the keys of \ref YoungestByKind.
-    HWEvents PendingEvents;
+  /// Updates the cache for \p R, the new youngest record.
+  void append(const TimelineRecord &R);
 
-    bool operator==(const TimelineCache &Other) const {
-      return YoungestByRegUnit == Other.YoungestByRegUnit &&
-             YoungestByKind == Other.YoungestByKind &&
-             PendingEvents == Other.PendingEvents;
-    }
-  };
+  /// Updates the cache for the removal of the \p N oldest of \p Records, the
+  /// records the cache was built from. Must be called before they are erased.
+  void eraseOldest(ArrayRef<TimelineRecord> Records, unsigned N);
 
+  /// \returns the stamp of the youngest record that matches, or std::nullopt
+  /// if no record matches. See \ref EventTracker::getWaitValueForYoungest for
+  /// the meaning of \p RUs and \p Kind.
+  std::optional<StampT> findYoungest(ArrayRef<MCRegUnit> RUs,
+                                     std::optional<SingleHWEvent> Kind) const;
+
+  /// \returns the kinds of the records.
+  HWEvents getPendingEvents() const { return PendingEvents; }
+
+  bool operator==(const InstCounterQueryCache &Other) const;
+
+private:
+  /// Stamp of the youngest record of each key (see \ref makeKey).
+  DenseMap<RegUnitEventKey, StampT> YoungestByRegUnit;
+
+  /// Stamp of the youngest record of each kind.
+  SmallDenseMap<SingleHWEvent, StampT, 4> YoungestByKind;
+
+  /// Kinds of the records: the keys of \ref YoungestByKind.
+  HWEvents PendingEvents;
+};
+
+/// All tracked state of one counter:
+///   - Its overall state: a conservative count, and whether it is
+///     indeterminate.
+///   - Its \ref InstCounterTimeline and the \ref InstCounterQueryCache of that
+///     timeline.
+/// The only place where the timeline is mutated, so it is the one that keeps
+/// the cache in sync. It also owns the record policies that need event
+/// semantics: compaction and persistent-only removal.
+///
+/// The methods implement those of \ref EventTracker with the same names, on
+/// one counter.
+class InstCounterTracker {
+public:
   /// Info about the counter. Never null once owned by an \ref EventTracker.
   const AMDGPUInstCounter *IC = nullptr;
 
-  SmallVector<TimelineEntry, 8> Timeline;
+  unsigned getCount() const { return Count; }
+  bool isIndeterminate() const { return IsIndeterminate; }
+  bool isCapped() const;
 
-  /// The current value of the counter. This is a max (upper bound) across
-  /// all possible execution paths at runtime. It cannot be inferred from the
-  /// Timeline alone and is thus a separate tracking domain.
-  uint32_t Count = 0;
-
-  /// Monotonic clock, incremented by the increment of each recorded event
-  /// (see \ref EventTracker::record).
-  /// Unlike \ref Count, it is not clamped by drains or
-  /// widened, so the wait values of records can be derived from it.
-  uint32_t Clock = 0;
-
-  /// Stamps at or below the watermark belong to events that are known to have
-  /// completed: a stamp is live iff `Stamp > Watermark`. Raised by
-  /// \ref EventTracker::drain, reset to 0 by joins that rebase the clock.
-  /// Invariant: `Watermark <= Clock`, and every record in \ref Timeline is
-  /// live.
-  uint32_t Watermark = 0;
-
-  /// Always equal to `computeCache(Timeline)`, but kept up to date
-  /// incrementally where possible.
-  TimelineCache Cache;
-
-  bool IsIndeterminate = false;
-
-  /// \returns the wait value of \p R, which must belong to this timeline:
-  uint32_t waitOf(const TimelineEntry &R) const { return waitOf(R.Stamp); }
-
-  uint32_t waitOf(uint32_t Stamp) const {
-    assert(Stamp <= Clock);
-    return Clock - Stamp;
+  /// \returns true if the counter is idle and has no pending record.
+  bool empty() const {
+    return Timeline.empty() && Count == 0 && !IsIndeterminate;
   }
 
-  /// \returns true if events recorded at \p Stamp may still be in flight.
-  bool isLive(uint32_t Stamp) const { return Stamp > Watermark; }
+  const InstCounterTimeline &getTimeline() const { return Timeline; }
+  const InstCounterQueryCache &getCache() const { return Cache; }
 
-  /// \returns the stamp of the youngest record that has any of \p RegUnits
-  /// (with kind \p Kind, if set), or std::nullopt if no record matches.
-  std::optional<uint32_t>
-  getYoungestStamp(ArrayRef<MCRegUnit> RegUnits,
-                   std::optional<SingleHWEvent> Kind) const;
+  /// \returns the stamp of the new record.
+  StampT record(const EventInfo &Info);
+  void drain(unsigned N);
+  void drainIf(function_ref<bool(const EventInfo &)> Pred);
+  void drainCappedRecords();
+  void markIndeterminate();
 
-  /// \returns the cache of \p Timeline, which must be sorted.
-  static TimelineCache computeCache(ArrayRef<TimelineEntry> Timeline);
+  /// Sets the count to the limit of the counter, leaving the timeline
+  /// untouched. \returns false if the counter has no limit.
+  bool widen();
 
-  /// Removes the oldest \p NumRecords records from the timeline, keeping
-  /// \ref Cache up to date.
-  void eraseOldest(unsigned NumRecords);
+  /// Removes the records that are not persistent and fully shadowed by
+  /// younger records (see \ref EventTracker::exitBlock).
+  void compact();
+
+  /// \returns the join of \p Preds, which are trackers of the counter \p IC
+  /// (see \ref EventTracker::enterBlock).
+  static InstCounterTracker join(const AMDGPUInstCounter &IC,
+                                 ArrayRef<const InstCounterTracker *> Preds);
+
+  std::optional<unsigned>
+  getWaitValueForYoungest(ArrayRef<MCRegUnit> RUs,
+                          std::optional<SingleHWEvent> Kind) const;
+  bool findPersistentRecord(
+      function_ref<bool(const EventInfo &, uint32_t WaitValue)> Fn) const;
+
+  bool isEquivalentTo(const InstCounterTracker &Other) const;
+  void print(raw_ostream &OS, unsigned Indent = 0) const;
+
+#if !defined(NDEBUG) || defined(EXPENSIVE_CHECKS)
+  /// Verifies that the invariants of this class hold. If \p IsCompacted, also
+  /// verifies that the timeline is compacted.
+  void verify(bool IsCompacted) const;
+#endif
+
+private:
+  /// Erases the oldest \p N records, keeping \ref Cache up to date.
+  void eraseOldest(unsigned N);
+
+  /// Upper bound of the value of the counter across all execution paths. It
+  /// cannot be inferred from the timeline: it is a separate tracking domain.
+  uint32_t Count = 0;
+
+  /// The counter may hold events that are not tracked.
+  bool IsIndeterminate = false;
+
+  InstCounterTimeline Timeline;
+
+  /// Always equal to `InstCounterQueryCache(Timeline.getRecords())`, but kept
+  /// up to date incrementally where possible.
+  InstCounterQueryCache Cache;
 };
 } // namespace et_detail
 
 class EventTrackerCheckpoint;
 class EventTrackerRebaser;
 
-/// Per-MBB tracking context which tracks the current value (count) of each
-/// instruction counter and the timeline of records for each instruction
-/// counter.
+/// Pending events of every counter at one point of one MBB, for a reverse
+/// postorder dataflow analysis. Per-counter state lives in
+/// \ref et_detail::InstCounterTracker; this class adds the per-block protocol:
+///   1. \ref enterBlock joins the out-states of the predecessors.
+///   2. While visiting the MBB in order, \ref record each event and
+///      \ref drain each wait. Queries can be made at any point.
+///   3. \ref exitBlock compacts the state, which becomes the out-state.
 ///
-/// This class is only responsible for tracking records for every
-/// \ref InstCounterType. It does not deal with calculating the waitcnts needed,
-/// or doing more advanced reasoning over the timeline for specific queries
-/// (e.g. finding an aliasing store). These responsibilities are left to
-/// helpers built on top of this class (see the file header).
-///
-/// It is intended to be used during a reverse postorder dataflow analysis of a
-/// function. The expected usage pattern is to call
-/// \ref EventTracker::enterBlock, then visit the MBB in instruction order, call
-/// \ref EventTracker::record whenever an interesting event occurs, call
-/// \ref EventTracker::drain whenever a wait on a counter is performed, and
-/// finally call \ref EventTracker::exitBlock.
-/// In between those operations, the user of the class can use all other methods
-/// to query the current state of a counter, iterate its timeline, etc.
-///
-/// Records can only be added or removed between \ref EventTracker::enterBlock
-/// and \ref EventTracker::exitBlock. Only trackers that are not in a block can
-/// be used as predecessors in \ref EventTracker::enterBlock.
-///
-/// Allocation/storage/mapping of EventTrackers to MBBs is left to the user of
-/// the class.
-///
-/// Whenever the dataflow analysis re-visits a block, the user of the class is
-/// expected to re-use the same EventTracker (which is required in case the MBB
-/// is its own predecessor) and call \ref EventTracker::enterBlock again, which
-/// clears the state and re-imports all incoming state.
-///
-/// Newly constructed trackers begin as "not in a block".
+/// Records can only be added or removed between \ref enterBlock and
+/// \ref exitBlock, and only trackers outside of a block (as are new ones) can
+/// be predecessors. When a block is revisited, reuse its tracker (it may be
+/// its own predecessor). Mapping trackers to MBBs is left to the client.
 class EventTracker {
-  using TimelineEntry = et_detail::TimelineEntry;
-  using CounterData = et_detail::CounterData;
+  using InstCounterTracker = et_detail::InstCounterTracker;
 
 public:
-  using RecordData = EventTrackerContext::RecordData;
+  using EventInfo = EventTrackerContext::EventInfo;
 
-  /// \p Ctx provides the \ref EventTrackerContext::RecordData of the
+  /// \p Ctx provides the \ref EventTrackerContext::EventInfo of the
   /// records. It must outlive the tracker, and be shared by all trackers that
   /// exchange state.
   /// \p MBB is the MachineBasicBlock for this tracker.
@@ -331,9 +446,9 @@ public:
 
   /// Prepare this EventTracker for iteration through its basic block.
   ///
-  /// Clears the current state and merges the state of the EventTrackers of
-  /// predecessor MBBs. Records of the same MachineInstr are merged and only the
-  /// lowest wait value is kept. Counts are merged by taking the maximum.
+  /// Clears the current state and joins the state of the EventTrackers of
+  /// predecessor MBBs. Records of the same MachineInstr are collapsed and only
+  /// the lowest wait value is kept. Counts are joined by taking the maximum.
   ///
   /// \param Preds the EventTrackers of the predecessors of the MBB, in any
   /// order. May contain this EventTracker if the MBB is its own predecessor.
@@ -343,11 +458,11 @@ public:
   /// \pre This tracker is not in a block (asserted).
   EventTrackerRebaser enterBlock(ArrayRef<const EventTracker *> Preds);
 
-  /// Ends the visit of the block, which may result in compressing the internal
-  /// state of the tracker to a more efficient state. Only the most recent
+  /// Ends the visit of the block, which may result in compacting the internal
+  /// state of the tracker to a more efficient state. Only the youngest
   /// record of each MachineInstr is kept, and only if it is either:
   ///   - Persistent.
-  ///   - The most recent non-persistent record of a given Kind or (RU, Kind)
+  ///   - The youngest non-persistent record of a given Kind or (RU, Kind)
   ///     pair.
   /// Only non-persistent records shadow each other: a persistent record never
   /// causes another record to be removed, so removing it later (see
@@ -359,20 +474,22 @@ public:
   /// \ref exitBlock.
   bool isInBlock() const { return InBlock; }
 
+  /// \returns the MachineBasicBlock of this tracker.
+  const MachineBasicBlock &getMBB() const { return *MBB; }
+
   /// Appends a record of \p MI on \p T, which starts at a wait value of 0.
   /// The \ref EventTrackerContext is responsible for computing the relevant
-  /// facts of \p MI on \p T (via \ref EventTrackerContext::RecordData).
+  /// facts of \p MI on \p T (via \ref EventTrackerContext::EventInfo).
   ///
   /// Every pre-existing record of \p T ages by the
-  /// \ref EventTrackerContext::RecordData::Increment of the new record, and
+  /// \ref EventTrackerContext::EventInfo::Increment of the new record, and
   /// \ref count of \p T grows by it, capped at the limit of \p T.
   ///
   /// \returns the checkpoint of the new event.
   /// \pre This tracker is in a block (asserted).
   EventTrackerCheckpoint record(InstCounterType T, MachineInstr &MI);
 
-  /// \returns the largest wait value N such that waiting for the counter of
-  /// \p CP to reach N or lower guarantees that every event recorded at or
+  /// \returns the wait value that guarantees that every event recorded at or
   /// before \p CP has completed, or std::nullopt if this is already
   /// guaranteed (\p CP is dead).
   ///
@@ -393,7 +510,7 @@ public:
 
   /// \returns true if the \ref count of \p T is at its max (the limit of the
   /// counter), and new events do not increment the counter value anymore.
-  bool isCapped(InstCounterType T) const { return isCapped(Counters[T]); }
+  bool isCapped(InstCounterType T) const { return Counters[T].isCapped(); }
 
   /// Drains the timeline of \p T such that:
   /// - The \ref count of \p T is no higher than \p N.
@@ -403,18 +520,14 @@ public:
   void drain(InstCounterType T, unsigned N = 0);
 
   /// Removes every persistent record of \p T matching \p Pred, wherever it is
-  /// in the timeline. \p Pred is only called on persistent records:
-  /// non-persistent records are never removed. Wait values of the remaining
-  /// records, \ref count and the clock are unchanged.
-  ///
-  /// This is sound because wait values are derived from the clock (see the
-  /// file header): removing a record never changes the wait values of the
-  /// others. \ref exitBlock relies on the same property.
+  /// in the timeline. \p Pred is only called on persistent records, youngest
+  /// first: non-persistent records are never removed. Wait values of the
+  /// remaining records and \ref count are unchanged.
   ///
   /// \pre Every removed record has completed on every path where it exists.
   /// The caller is responsible for this: the tracker cannot check it.
   /// \pre This tracker is in a block (asserted).
-  void drainIf(InstCounterType T, function_ref<bool(const RecordData &)> Pred);
+  void drainIf(InstCounterType T, function_ref<bool(const EventInfo &)> Pred);
 
   /// Mark \p T as being indeterminate, which means that we only track a subset
   /// of events.
@@ -437,22 +550,22 @@ public:
   /// \returns the set of pending HWEvents for \p T.
   HWEvents getPendingEvents(InstCounterType T) const;
 
-  /// \returns true if \p T may have events in flight
+  /// \returns true if \p T may have pending events.
   bool hasPending(InstCounterType T) const {
     return getPendingEvents(T).any() || isIndeterminate(T);
   }
 
-  /// \returns true if nothing is in flight: every tracked counter has an empty
+  /// \returns true if nothing is pending: every tracked counter has an empty
   /// timeline, a zero count and is not indeterminate.
   bool empty() const;
 
-  /// Drain all records of \p T that have a wait value >= the cap of \p T.
+  /// Drain all records of \p T that have a wait value >= the limit of \p T.
   /// \pre This tracker is in a block (asserted).
   void drainCappedRecords(InstCounterType T);
 
-  /// Visits the persistent records of \p T that are in flight (not drained),
+  /// Visits the persistent records of \p T that are pending (not drained),
   /// youngest first (ascending wait value), until \p Fn returns true. \p Fn
-  /// receives the record and its wait value, and must not modify the tracker.
+  /// receives the event and its wait value, and must not modify the tracker.
   /// Non-persistent records are never visited: use
   /// \ref getWaitValueForYoungest to query them.
   /// \returns true if \p Fn returned true.
@@ -464,22 +577,17 @@ public:
   /// of persistent records.
   bool findPersistentRecord(
       InstCounterType T,
-      function_ref<bool(const RecordData &, uint32_t WaitValue)> Fn) const;
+      function_ref<bool(const EventInfo &, uint32_t WaitValue)> Fn) const;
 
-  /// \returns the largest wait value N such that waiting for the counter \p T
-  /// to reach N or lower guarantees that the youngest matching record has
-  /// completed (i.e. the minimum wait value of the matching records), or
-  /// std::nullopt if no record matches. A record matches if:
+  /// \returns the wait value of the youngest matching record of \p T (i.e.
+  /// the lowest wait value of the matching records), or std::nullopt if no
+  /// record matches. A record matches if:
   ///   - \p RegUnits is not empty: it has any of \p RegUnits, and is of kind
   ///     \p Kind if set.
   ///   - \p RegUnits is empty: it is of kind \p Kind, with or without register
   ///     units. If \p Kind is not set, no record matches.
-  /// Conservative across merged paths.
-  ///
-  /// This considers every record, persistent or not, and is a cache lookup
-  /// (O(size of \p RegUnits)). It is stable under compaction (see
-  /// \ref exitBlock): the youngest record of each (RU, kind) pair and of each
-  /// kind is never removed.
+  /// Conservative across joined paths. Considers every record, persistent or
+  /// not.
   std::optional<unsigned> getWaitValueForYoungest(
       InstCounterType T, ArrayRef<MCRegUnit> RegUnits,
       std::optional<SingleHWEvent> Kind = std::nullopt) const;
@@ -505,27 +613,15 @@ public:
 #endif
 
 private:
-  bool isCapped(const CounterData &CD) const;
-
-  /// Sets the \ref count of \p CD to its limit, leaving the timeline untouched.
-  /// \returns false if \p CD isn't tracked or has no limit.
-  bool widenCount(CounterData &CD);
-
-  /// Removes the records that are not persistent and fully shadowed by
-  /// younger records (see \ref exitBlock).
-  void compact();
-
-  /// Import all records from the predecessor trackers in \p Preds and
-  /// reconcile divergence at joins.
-  void recordIncomings(ArrayRef<const EventTracker *> Preds);
-
-  /// Sets \p CD to the merge of the same counter in all of \p Preds: records
-  /// of the same MachineInstr are collapsed (see \ref enterBlock). \p CD may
-  /// belong to one of \p Preds.
-  void mergeIncomings(CounterData &CD, ArrayRef<const EventTracker *> Preds);
-
   /// Reads the frames of the trackers it translates between.
   friend class EventTrackerRebaser;
+
+  /// \returns the frame of the timeline of \p T, or an empty frame if \p T is
+  /// not tracked.
+  et_detail::TimelineFrame getFrame(InstCounterType T) const;
+
+  /// Sets every counter to the join of the same counter in all of \p Preds.
+  void joinPredecessors(ArrayRef<const EventTracker *> Preds);
 
   /// Never null. A pointer so that trackers stay copy-assignable.
   EventTrackerContext *Ctx;
@@ -534,18 +630,11 @@ private:
 
   /// One entry per counter of the target: counters missing on the target are
   /// untracked. Queries on them see an idle counter, mutations are not allowed.
-  InstCounterMap<CounterData> Counters;
+  InstCounterMap<InstCounterTracker> Counters;
 
   /// True between \ref enterBlock and \ref exitBlock.
   bool InBlock = false;
 };
-
-/// TODO: Document the concept of "frames" more clearly:
-///   - Checkpoints are relative to a frame
-///   - A frame is a specific MBB at a given point in time. re-entering the MBB
-///   is a new frame, a different MBB is another frame, etc.
-///   - Tracker is responsible for providing means to transport such checkpoints
-///   to a new frame.
 
 /// An opaque point on the timeline of one counter: the instant at which an
 /// event was recorded (see \ref EventTracker::record). It dies once a
@@ -579,18 +668,20 @@ public:
 private:
   friend class EventTracker;
   friend class EventTrackerRebaser;
-  EventTrackerCheckpoint(InstCounterType T, uint32_t Stamp)
+  EventTrackerCheckpoint(InstCounterType T, et_detail::StampT Stamp)
       : T(T), Stamp(Stamp) {}
 
   // NOTE: A frame id, stored here and in the tracker and renewed on each
   // enterBlock, would catch a checkpoint used with the wrong tracker.
   InstCounterType T;
   /// Value of the counter's clock at the checkpoint.
-  uint32_t Stamp;
+  et_detail::StampT Stamp;
 };
 
-/// Translates \ref EventTrackerCheckpoint "checkpoints" of predecessor trackers
-/// into checkpoints of the tracker that entered the block. Returned by
+/// Translates \ref EventTrackerCheckpoint "checkpoints" of predecessor
+/// \ref EventTracker "trackers" into checkpoints of the tracker that entered
+/// the block, using the predecessors' frames (see
+/// \ref et_detail::TimelineFrame) captured before the join. Returned by
 /// \ref EventTracker::enterBlock. Owns its data, so it stays valid after the
 /// predecessors change (including when the block is its own predecessor).
 class EventTrackerRebaser {
@@ -615,26 +706,20 @@ private:
 
   /// Captures the clocks of \p ET, the tracker that entered the block, after
   /// the join. Stamps keep their wait value across the join, whether a counter
-  /// was copied (same clock) or merged (rebased on a new clock).
+  /// was copied (same clock) or joined (rebased on a new clock).
   void setNewClocks(const EventTracker &ET);
 
-  /// The frame of one counter of one predecessor, before the join.
-  struct CounterEntry {
-    uint32_t PredClock = 0;
-    uint32_t PredWatermark = 0;
-  };
-
-  /// The frame of every counter of one predecessor.
+  /// The frame of every counter of one predecessor, before the join.
   struct PredFrame {
     int MBBNumber = -1;
-    std::array<CounterEntry, NUM_INST_CNTS> Counters;
+    std::array<et_detail::TimelineFrame, NUM_INST_CNTS> Counters;
   };
 
   /// Sorted by \ref PredFrame::MBBNumber, one per predecessor.
   SmallVector<PredFrame, 2> PredFrames;
 
   /// Clock of each counter of the entered block's tracker, after the join.
-  std::array<uint32_t, NUM_INST_CNTS> NewClocks = {};
+  std::array<et_detail::StampT, NUM_INST_CNTS> NewClocks = {};
 };
 
 } // namespace AMDGPU

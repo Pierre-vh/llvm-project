@@ -382,7 +382,7 @@ bool WaitcntEventTrackerContext::recordNeedsIdentity(
          SIInstrInfo::isSBarrierSCCWrite(MI.getOpcode());
 }
 
-EventTrackerContext::RecordData
+EventTrackerContext::EventInfo
 WaitcntEventTrackerContext::compute(MachineInstr *MI,
                                     const AMDGPUInstCounter &IC) {
   const HWEvents Events =
@@ -403,8 +403,8 @@ WaitcntEventTrackerContext::compute(MachineInstr *MI,
       ST.hasVOP3PX2IncrementsVaVdstTwice())
     Increment = 2;
 
-  return RecordData(*this, MI, SingleHWEvent::encode(Events),
-                    recordNeedsIdentity(*MI), RegUnits, Increment);
+  return EventInfo(*this, MI, SingleHWEvent::encode(Events),
+                   recordNeedsIdentity(*MI), RegUnits, Increment);
 }
 
 /// \returns true if \p MI is a memory access that only increments the vector

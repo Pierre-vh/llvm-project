@@ -161,7 +161,7 @@ protected:
   /// by this context. Computing them once per (\p MI, \p IC) instead of on
   /// every
   /// \ref EventTracker::record is therefore NFC.
-  RecordData compute(MachineInstr *MI, const AMDGPUInstCounter &IC) override;
+  EventInfo compute(MachineInstr *MI, const AMDGPUInstCounter &IC) override;
 
 private:
   /// \returns true if the identity of \p MI matters and must be preserved,

@@ -1101,7 +1101,7 @@ void AMDGPUNewInsertWaitcnts::clearBarrierSCCWrites(State &S,
   const int64_t BarrierId = MI.getOperand(0).getImm();
   // Barrier signals that write SCC are persistent (see
   // WaitcntEventTrackerContext::recordNeedsIdentity), so drainIf sees them.
-  S.ET.drainIf(KM_CNT, [&](const EventTracker::RecordData &R) {
+  S.ET.drainIf(KM_CNT, [&](const EventTracker::EventInfo &R) {
     if (HWEvents(R.Kind) != HWEvents::SCC_WRITE)
       return false;
     const MachineInstr &P = *R.MI;
@@ -1270,7 +1270,7 @@ void AMDGPUNewInsertWaitcnts::waitForMatchingRecords(
   const bool WillNeedWaitZero = willNeedWaitZero(S, T);
   std::optional<uint32_t> Found;
   S.ET.findPersistentRecord(
-      T, [&](const EventTracker::RecordData &R, uint32_t WaitValue) {
+      T, [&](const EventTracker::EventInfo &R, uint32_t WaitValue) {
         // Stop the visit if nothing we do here can tighten the wait.
         if (WaitValue >= CurWait && !WillNeedWaitZero)
           return true;
